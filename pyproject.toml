@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rmsnorm"
+version = "0.1.0"
+description = "CUDA/PTX RMSNorm kernels with a QuACK-compatible Python interface"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = [
+    "ninja",
+    "pybind11",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rmsnorm*"]
+
+[tool.setuptools.package-data]
+rmsnorm = ["*.cu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

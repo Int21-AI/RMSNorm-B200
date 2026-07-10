@@ -54,7 +54,9 @@ def _load_ext():
             os.environ["PATH"] = user_bin + os.pathsep + os.environ.get("PATH", "")
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "10.0a")
         cuda_lib64 = _cuda_lib64()
-        extra_ldflags = [f"-Wl,-rpath,{cuda_lib64}"] if cuda_lib64 is not None else []
+        extra_ldflags = ["-lcuda"]
+        if cuda_lib64 is not None:
+            extra_ldflags.append(f"-Wl,-rpath,{cuda_lib64}")
         _EXT = load(
             name=f"rmsnorm_cuda_ext_{source_key}",
             sources=[str(source)],
@@ -202,6 +204,31 @@ def rmsnorm_fwd(
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     if (
         bias is None
+        and residual is None
+        and out_dtype is None
+        and residual_dtype is None
+        and not store_rstd
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dtype == torch.float32
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.size(1) == 1024
+        and weight is not None
+        and weight.is_cuda
+        and weight.device == x.device
+        and weight.dtype == torch.float32
+        and weight.dim() == 1
+        and weight.size(0) == 1024
+        and weight.is_contiguous()
+    ):
+        out = torch.empty_like(x)
+        ext = _EXT if _EXT is not None else _load_ext()
+        ext.rmsnorm_fwd_fp32_1024_plain(x, weight, out, float(eps))
+        return out, x, None
+
+    if (
+        bias is None
         and residual is not None
         and out_dtype is None
         and residual_dtype is None
@@ -231,7 +258,7 @@ def rmsnorm_fwd(
         ext = _EXT if _EXT is not None else _load_ext()
         if (x.dtype == torch.float16 and x.size(1) in (1024, 2048, 4096, 8192)) or (
             x.dtype == torch.bfloat16 and x.size(1) in (1024, 2048, 4096, 8192)
-        ) or (x.dtype == torch.float32 and x.size(1) in (512, 2048)):
+        ) or (x.dtype == torch.float32 and x.size(1) in (512, 1024, 2048)):
             ext.rmsnorm_fwd_residual_plain(x, weight, residual, out, residual_out, float(eps))
             return out, residual_out, None
         ext.rmsnorm_fwd(
@@ -267,8 +294,12 @@ def rmsnorm_fwd(
         and weight.is_contiguous()
         and not torch.compiler.is_compiling()
     ):
-        out = torch.empty_like(x)
         ext = _EXT if _EXT is not None else _load_ext()
+        if x.dtype == torch.float32 and x.size(1) == 1024:
+            out = torch.empty_like(x)
+            ext.rmsnorm_fwd_fp32_1024_plain(x, weight, out, float(eps))
+            return out, x, None
+        out = torch.empty_like(x)
         if x.dtype == torch.float16 and x.size(1) == 32768:
             ext.rmsnorm_fwd_fp16_32768_plain(x, weight, out, float(eps))
             return out, x, None

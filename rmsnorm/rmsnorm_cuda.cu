@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cooperative_groups.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <torch/extension.h>
@@ -129,6 +130,19 @@ __device__ __forceinline__ uint4 ld_global_ca_u128(void const* ptr) {
   return value;
 }
 
+__device__ __forceinline__ uint4 ld_global_nc_u128(void const* ptr) {
+  U128Raw value;
+  asm volatile("{\n\t"
+               ".reg .b128 value128;\n\t"
+               "ld.global.nc.b128 value128, [%2];\n\t"
+               "mov.b128 {%0, %1}, value128;\n\t"
+               "}"
+               : "=l"(value.u64.x), "=l"(value.u64.y)
+               : "l"(ptr)
+               : "memory");
+  return value.u32;
+}
+
 __device__ __forceinline__ uint64_t createpolicy_evict_last_l2(void const* ptr,
                                                                uint32_t size) {
   uint64_t policy;
@@ -193,10 +207,29 @@ __device__ __forceinline__ void st_global_cs_v4_f32(float* ptr,
                : "memory");
 }
 
+__device__ __forceinline__ uint4 ld_shared_u128(void const* ptr) {
+  uint4 value;
+  unsigned const addr = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
+  asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+               : "r"(addr)
+               : "memory");
+  return value;
+}
+
 __device__ __forceinline__ void cp_async_ca_shared_global_16(void* smem_ptr,
                                                              void const* gmem_ptr) {
   unsigned const smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+               :
+               : "r"(smem_addr), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void cp_async_ca_shared_global_8_l2_128(
+    void* smem_ptr,
+    void const* gmem_ptr) {
+  unsigned const smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 8;"
                :
                : "r"(smem_addr), "l"(gmem_ptr));
 }
@@ -212,6 +245,262 @@ __device__ __forceinline__ void cp_async_bulk_shared_global(void* smem_ptr,
                :
                : "r"(smem_addr), "l"(gmem_ptr), "r"(bytes), "r"(bar_addr)
                : "memory");
+}
+
+#if 0
+__device__ __forceinline__ void issue_bwd_tma_stage(
+    uint4* x_smem,
+    uint4* dout_smem,
+    CUtensorMap const* x_tma,
+    CUtensorMap const* dout_tma,
+    int outer_coord,
+    uint64_t* bar,
+    bool active) {
+  unsigned const x_smem_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(x_smem));
+  unsigned const dout_smem_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(dout_smem));
+  uint64_t const x_map_addr = reinterpret_cast<uint64_t>(x_tma);
+  uint64_t const dout_map_addr = reinterpret_cast<uint64_t>(dout_tma);
+  unsigned const bar_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(bar));
+  constexpr uint32_t kExpectedBytes = 32 * 1024;
+  constexpr uint32_t kFullWarpMask = 0xffffffffu;
+  uint32_t const active_u32 = active ? 1u : 0u;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred active_p, elected;\n\t"
+      ".reg .u32 smem, coord, zero;\n\t"
+      "setp.ne.u32 active_p, %6, 0;\n\t"
+      "@!active_p bra.uni tma_done%=;\n\t"
+      "elect.sync _|elected, %8;\n\t"
+      "@elected mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 "
+      "_, [%4], %7;\n\t"
+      "mov.u32 zero, 0;\n\t"
+      "mov.u32 smem, %0;\n\t"
+      "mov.u32 coord, %5;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%2, {zero, coord}], [%4];\n\t"
+      "mov.u32 smem, %1;\n\t"
+      "mov.u32 coord, %5;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "add.u32 smem, smem, 1024;\n\t"
+      "add.u32 coord, coord, 1;\n\t"
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes [smem], [%3, {zero, coord}], [%4];\n\t"
+      "tma_done%=:\n\t"
+      "}"
+      :
+      : "r"(x_smem_addr), "r"(dout_smem_addr), "l"(x_map_addr),
+        "l"(dout_map_addr), "r"(bar_addr), "r"(outer_coord), "r"(active_u32),
+        "r"(kExpectedBytes), "r"(kFullWarpMask)
+      : "memory");
+}
+#endif
+
+#define RMSNORM_TMA_BURST_STEP(MAP)                                           \
+  "cp.async.bulk.tensor.2d.shared::cta.global.tile."                          \
+  "mbarrier::complete_tx::bytes.L2::cache_hint "                              \
+  "[smem], [" MAP ", {zero, coord}], [%4], %8;\n\t"                           \
+  "add.u32 smem, smem, 4096;\n\t"                                            \
+  "add.u32 coord, coord, 4;\n\t"
+#define RMSNORM_TMA_BURST_2(MAP) \
+  RMSNORM_TMA_BURST_STEP(MAP) RMSNORM_TMA_BURST_STEP(MAP)
+#define RMSNORM_TMA_BURST_4(MAP) \
+  RMSNORM_TMA_BURST_2(MAP) RMSNORM_TMA_BURST_2(MAP)
+
+__device__ __forceinline__ void issue_bwd_tma_stage_burst(
+    uint4* x_smem,
+    uint4* dout_smem,
+    CUtensorMap const* x_tma,
+    CUtensorMap const* dout_tma,
+    int outer_coord,
+    uint64_t* bar) {
+  unsigned const x_smem_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(x_smem));
+  unsigned const dout_smem_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(dout_smem));
+  uint64_t const x_map_addr = reinterpret_cast<uint64_t>(x_tma);
+  uint64_t const dout_map_addr = reinterpret_cast<uint64_t>(dout_tma);
+  unsigned const bar_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(bar));
+  constexpr uint32_t kExpectedBytes = 32 * 1024;
+  constexpr uint32_t kFullWarpMask = 0xffffffffu;
+  uint64_t const cache_hint = 0;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred elected;\n\t"
+      ".reg .u32 smem, coord, zero;\n\t"
+      "elect.sync _|elected, %7;\n\t"
+      "@!elected bra tma_done%=;\n\t"
+      "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%4], %6;\n\t"
+      "mov.u32 zero, 0;\n\t"
+      "mov.u32 smem, %0;\n\t"
+      "mov.u32 coord, %5;\n\t"
+      RMSNORM_TMA_BURST_4("%2")
+      "mov.u32 smem, %1;\n\t"
+      "mov.u32 coord, %5;\n\t"
+      RMSNORM_TMA_BURST_4("%3")
+      "tma_done%=:\n\t"
+      "}"
+      :
+      : "r"(x_smem_addr),
+        "r"(dout_smem_addr),
+        "l"(x_map_addr),
+        "l"(dout_map_addr),
+        "r"(bar_addr),
+        "r"(outer_coord),
+        "r"(kExpectedBytes),
+        "r"(kFullWarpMask),
+        "l"(cache_hint)
+      : "memory");
+}
+
+#undef RMSNORM_TMA_BURST_4
+#undef RMSNORM_TMA_BURST_2
+#undef RMSNORM_TMA_BURST_STEP
+
+__device__ __forceinline__ void cp_async_bulk_tensor_2d_shared_global(
+    void* smem_ptr,
+    CUtensorMap const* tensor_map,
+    int coord0,
+    int coord1,
+    uint64_t* bar) {
+  uint64_t const map_addr = reinterpret_cast<uint64_t>(tensor_map);
+  unsigned const smem_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+  unsigned const bar_addr =
+      static_cast<unsigned>(__cvta_generic_to_shared(bar));
+  uint64_t const cache_hint = 0;
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile."
+      "mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%3, %4}], [%2], %5;"
+      :
+      : "r"(smem_addr),
+        "l"(map_addr),
+        "r"(bar_addr),
+        "r"(coord0),
+        "r"(coord1),
+        "l"(cache_hint)
+      : "memory");
 }
 
 __device__ __forceinline__ void cp_async_commit_group() {
@@ -230,6 +519,14 @@ __device__ __forceinline__ void cluster_barrier_inline() {
 
 __device__ __forceinline__ void cluster_barrier_inline_relaxed() {
   asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+  asm volatile("barrier.cluster.wait;" ::: "memory");
+}
+
+__device__ __forceinline__ void cluster_arrive_relaxed_inline() {
+  asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+}
+
+__device__ __forceinline__ void cluster_wait_inline() {
   asm volatile("barrier.cluster.wait;" ::: "memory");
 }
 
@@ -263,7 +560,6 @@ __device__ __forceinline__ void mbarrier_init_fence_cluster() {
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 
-
 __device__ __forceinline__ void mbarrier_arrive_expect_tx_local(uint64_t* bar,
                                                                 uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
@@ -272,6 +568,12 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx_local(uint64_t* bar,
                : "memory");
 }
 
+__device__ __forceinline__ void mbarrier_arrive_local(uint64_t* bar) {
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
+               :
+               : "r"(smem_addr_u32(bar))
+               : "memory");
+}
 
 __device__ __forceinline__ void mbarrier_wait_parity_local(uint64_t* bar,
                                                            uint32_t phase) {
@@ -279,13 +581,89 @@ __device__ __forceinline__ void mbarrier_wait_parity_local(uint64_t* bar,
   do {
     asm volatile("{\n\t"
                  ".reg .pred p;\n\t"
-                 "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2;\n\t"
+                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\t"
                  "selp.b32 %0, 1, 0, p;\n\t"
                  "}"
                  : "=r"(done)
                  : "r"(smem_addr_u32(bar)), "r"(phase)
                  : "memory");
   } while (!done);
+}
+
+__device__ __forceinline__ void mbarrier_arrive_remote_relaxed(uint64_t* bar,
+                                                               int peer_rank) {
+  unsigned const remote_bar = map_shared_rank_u32(bar, peer_rank);
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
+               :
+               : "r"(remote_bar)
+               : "memory");
+}
+
+__device__ __forceinline__ void fence_proxy_async_shared_cta() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
+template <int TileBytes, bool UseTma, bool StageDresidual = false>
+__device__ __forceinline__ void issue_bwd_bulk_stage(
+    uint4* x_smem,
+    uint4* dout_smem,
+    uint4* dresidual_smem,
+    float const* x,
+    float const* dout,
+    CUtensorMap const* x_tma,
+    CUtensorMap const* dout_tma,
+    CUtensorMap const* dresidual_tma,
+    int tma_outer_coord,
+    uint64_t* bar) {
+  constexpr int kBulkBytes = TileBytes < 16 * 1024 ? TileBytes : 16 * 1024;
+  constexpr int kTmaOuterElementsPerBulk =
+      kBulkBytes / int(sizeof(float)) / 256;
+  static_assert(TileBytes % kBulkBytes == 0);
+  static_assert(!StageDresidual || UseTma);
+  if constexpr (UseTma) {
+    mbarrier_arrive_expect_tx_local(
+        bar, (2 + int(StageDresidual)) * TileBytes);
+    #pragma unroll
+    for (int offset = 0; offset < TileBytes; offset += kBulkBytes) {
+      int const outer_coord =
+          tma_outer_coord + offset / kBulkBytes * kTmaOuterElementsPerBulk;
+      cp_async_bulk_tensor_2d_shared_global(
+          reinterpret_cast<unsigned char*>(x_smem) + offset,
+          x_tma,
+          0,
+          outer_coord,
+          bar);
+      cp_async_bulk_tensor_2d_shared_global(
+          reinterpret_cast<unsigned char*>(dout_smem) + offset,
+          dout_tma,
+          0,
+          outer_coord,
+          bar);
+      if constexpr (StageDresidual) {
+        cp_async_bulk_tensor_2d_shared_global(
+            reinterpret_cast<unsigned char*>(dresidual_smem) + offset,
+            dresidual_tma,
+            0,
+            outer_coord,
+            bar);
+      }
+    }
+  } else {
+    mbarrier_arrive_expect_tx_local(bar, 2 * TileBytes);
+    #pragma unroll
+    for (int offset = 0; offset < TileBytes; offset += kBulkBytes) {
+      cp_async_bulk_shared_global(
+          reinterpret_cast<unsigned char*>(x_smem) + offset,
+          reinterpret_cast<unsigned char const*>(x) + offset,
+          kBulkBytes,
+          bar);
+      cp_async_bulk_shared_global(
+          reinterpret_cast<unsigned char*>(dout_smem) + offset,
+          reinterpret_cast<unsigned char const*>(dout) + offset,
+          kBulkBytes,
+          bar);
+    }
+  }
 }
 
 __device__ __forceinline__ void st_async_shared_cluster_mbarrier_f32(
@@ -584,6 +962,7 @@ __global__ void rmsnorm_fwd_contig_kernel(
     int64_t N,
     float eps) {
   constexpr int kVec = Vec128<T>::kElements;
+  constexpr int64_t kStaticN = int64_t(ThreadsPerRow) * kVec * MaxVecs;
   constexpr int kRowsPerBlock = NumThreads / ThreadsPerRow;
   constexpr int kWarpsPerRow = (ThreadsPerRow + 31) / 32;
 
@@ -599,50 +978,110 @@ __global__ void rmsnorm_fwd_contig_kernel(
 
   uint4 raw_x[MaxVecs];
   uint4 raw_res[MaxVecs];
-  static_assert(!PreloadWeight || HasResidual);
+  static_assert(!PreloadWeight || HasResidual || std::is_same_v<T, float>);
   Float4Raw weight_cache[PreloadWeight ? MaxVecs * (sizeof(T) == 2 ? 2 : 1) : 1];
   float thread_sum_sq = 0.0f;
+  float sum_sq0 = 0.0f;
+  float sum_sq1 = 0.0f;
+  float sum_sq2 = 0.0f;
+  float sum_sq3 = 0.0f;
 
   if (valid_row) {
     #pragma unroll
     for (int i = 0; i < MaxVecs; ++i) {
       int const vec = lane + i * ThreadsPerRow;
       int64_t const col_base = int64_t(vec) * kVec;
-      raw_x[i] = ld_global_u128(x + row * N + col_base);
+      if constexpr (std::is_same_v<T, float> && !HasResidual &&
+                    kStaticN == 1024) {
+        raw_x[i] = ld_global_nc_u128(x + row * N + col_base);
+      } else if constexpr (std::is_same_v<T, float> && HasResidual &&
+                           kStaticN == 2048) {
+        raw_x[i] = ld_global_u128(x + row * N + col_base);
+      } else {
+        raw_x[i] = ld_global_cg_u128(x + row * N + col_base);
+      }
       if constexpr (HasResidual) {
-        raw_res[i] = ld_global_cg_u128(residual + row * N + col_base);
+        if constexpr (std::is_same_v<T, float> && kStaticN == 2048) {
+          raw_res[i] = ld_global_u128(residual + row * N + col_base);
+        } else {
+          raw_res[i] = ld_global_cg_u128(residual + row * N + col_base);
+        }
         if constexpr (PreloadWeight) {
-          weight_cache[i * (sizeof(T) == 2 ? 2 : 1)].raw = ld_global_ca_u128(weight + col_base);
+          if constexpr (std::is_same_v<T, float> && kStaticN == 2048) {
+            weight_cache[i].raw = ld_global_u128(weight + col_base);
+          } else {
+            weight_cache[i * (sizeof(T) == 2 ? 2 : 1)].raw =
+                ld_global_ca_u128(weight + col_base);
+          }
           if constexpr (sizeof(T) == 2) {
             weight_cache[i * 2 + 1].raw = ld_global_ca_u128(weight + col_base + 4);
           }
         }
+      } else if constexpr (PreloadWeight) {
+        if constexpr (std::is_same_v<T, float> && !HasResidual && kStaticN == 1024) {
+          weight_cache[i].raw = ld_global_nc_u128(weight + col_base);
+        } else {
+          weight_cache[i].raw = ld_global_ca_u128(weight + col_base);
+        }
       }
       typename Vec128<T>::Storage sx;
       typename Vec128<T>::Storage sr;
-      sx.raw = raw_x[i];
       if constexpr (HasResidual) {
+        sx.raw = raw_x[i];
         sr.raw = raw_res[i];
       }
-      #pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        float value = to_float_t<T>(sx.elem[j]);
-        if constexpr (HasResidual) {
-          value += to_float_t<T>(sr.elem[j]);
+      if constexpr (std::is_same_v<T, float>) {
+        if constexpr (!HasResidual) {
+          sx.raw = raw_x[i];
         }
-        thread_sum_sq = fma_ptx(value, value, thread_sum_sq);
+        float value0 = sx.elem[0];
+        float value1 = sx.elem[1];
+        float value2 = sx.elem[2];
+        float value3 = sx.elem[3];
+        if constexpr (HasResidual) {
+          value0 += sr.elem[0];
+          value1 += sr.elem[1];
+          value2 += sr.elem[2];
+          value3 += sr.elem[3];
+        }
+        sum_sq0 = fma_ptx(value0, value0, sum_sq0);
+        sum_sq1 = fma_ptx(value1, value1, sum_sq1);
+        sum_sq2 = fma_ptx(value2, value2, sum_sq2);
+        sum_sq3 = fma_ptx(value3, value3, sum_sq3);
+      } else {
+        sx.raw = raw_x[i];
+        #pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          float value = to_float_t<T>(sx.elem[j]);
+          if constexpr (HasResidual) {
+            value += to_float_t<T>(sr.elem[j]);
+          }
+          thread_sum_sq = fma_ptx(value, value, thread_sum_sq);
+        }
       }
     }
   }
 
+  if constexpr (std::is_same_v<T, float>) {
+    thread_sum_sq = (sum_sq0 + sum_sq1) + (sum_sq2 + sum_sq3);
+  }
   float const sum_sq = row_reduce_sum<ThreadsPerRow>(thread_sum_sq, workspace);
-  float const variance = sum_sq * (1.0f / static_cast<float>(N)) + eps;
+  float const variance = sum_sq * (1.0f / static_cast<float>(kStaticN)) + eps;
   float const rstd = rsqrt_fast_ptx(variance);
 
   if constexpr (HasRstd) {
     if (valid_row && lane == 0) {
       rstd_out[row] = rstd;
     }
+  }
+
+  uint64_t weight_policy = 0;
+  if constexpr (std::is_same_v<T, float> && !HasResidual &&
+                kStaticN >= 8192) {
+    if ((lane & 31) == 0) {
+      weight_policy = createpolicy_evict_last_l2(weight, N * sizeof(float));
+    }
+    weight_policy = __shfl_sync(0xffffffff, weight_policy, 0);
   }
 
   if (valid_row) {
@@ -656,9 +1095,11 @@ __global__ void rmsnorm_fwd_contig_kernel(
       typename Vec128<T>::Storage sro;
       Float4Raw w0;
       Float4Raw w1;
-      sx.raw = raw_x[i];
       if constexpr (HasResidual) {
+        sx.raw = raw_x[i];
         sr.raw = raw_res[i];
+      } else if constexpr (!(std::is_same_v<T, float> && !HasResidual)) {
+        sx.raw = raw_x[i];
       }
       if constexpr (PreloadWeight) {
         w0 = weight_cache[i * (sizeof(T) == 2 ? 2 : 1)];
@@ -668,28 +1109,48 @@ __global__ void rmsnorm_fwd_contig_kernel(
       } else if constexpr (sizeof(T) == 2) {
         w0.raw = ld_global_ca_u128(weight + col_base);
         w1.raw = ld_global_ca_u128(weight + col_base + 4);
+      } else if constexpr (!HasResidual && kStaticN >= 8192) {
+        w0.raw = ld_global_nc_cache_hint_l2_256_u128(weight + col_base, weight_policy);
       } else {
         w0.raw = ld_global_ca_u128(weight + col_base);
       }
-      #pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        int64_t const col = col_base + j;
-        float value = to_float_t<T>(sx.elem[j]);
-        if constexpr (HasResidual) {
-          value += to_float_t<T>(sr.elem[j]);
-          sro.elem[j] = from_float_t<T>(value);
-        }
-        float const w = sizeof(T) == 2 ? (j < 4 ? w0.elem[j] : w1.elem[j - 4]) : w0.elem[j];
-        float y = value * rstd * w;
+      if constexpr (sizeof(T) == 4 && !HasResidual) {
+        sx.raw = raw_x[i];
+        float y0 = sx.elem[0] * rstd * w0.elem[0];
+        float y1 = sx.elem[1] * rstd * w0.elem[1];
+        float y2 = sx.elem[2] * rstd * w0.elem[2];
+        float y3 = sx.elem[3] * rstd * w0.elem[3];
         if (bias != nullptr) {
-          y += bias[col];
+          y0 += bias[col_base + 0];
+          y1 += bias[col_base + 1];
+          y2 += bias[col_base + 2];
+          y3 += bias[col_base + 3];
         }
-        sy.elem[j] = from_float_t<T>(y);
+        st_global_v4_f32(out + row * N + col_base, y0, y1, y2, y3);
+      } else {
+        #pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          int64_t const col = col_base + j;
+          float value = to_float_t<T>(sx.elem[j]);
+          if constexpr (HasResidual) {
+            value += to_float_t<T>(sr.elem[j]);
+            sro.elem[j] = from_float_t<T>(value);
+          }
+          float const w =
+              sizeof(T) == 2
+                  ? (j < 4 ? w0.elem[j] : w1.elem[j - 4])
+                  : w0.elem[j];
+          float y = value * rstd * w;
+          if (bias != nullptr) {
+            y += bias[col];
+          }
+          sy.elem[j] = from_float_t<T>(y);
+        }
+        if constexpr (HasResidual) {
+          st_global_u128(residual_out + row * N + col_base, sro.raw);
+        }
+        st_global_u128(out + row * N + col_base, sy.raw);
       }
-      if constexpr (HasResidual) {
-        st_global_u128(residual_out + row * N + col_base, sro.raw);
-      }
-      st_global_u128(out + row * N + col_base, sy.raw);
     }
   }
 }
@@ -704,6 +1165,7 @@ void rmsnorm_fwd_contig_fp32_preload_w_kernel(
     int64_t N,
     float eps) {
   constexpr int kVec = Vec128<float>::kElements;
+  constexpr int64_t kStaticN = int64_t(ThreadsPerRow) * kVec * MaxVecs;
   constexpr int kRowsPerBlock = NumThreads / ThreadsPerRow;
 
   extern __shared__ unsigned char smem_raw[];
@@ -726,7 +1188,7 @@ void rmsnorm_fwd_contig_fp32_preload_w_kernel(
     int64_t const col_base = int64_t(vec) * kVec;
     sw[i].raw = ld_global_ca_u128(weight + col_base);
     if (valid_row) {
-      raw_x[i] = ld_global_cg_u128(x + row * N + col_base);
+      raw_x[i] = ld_global_cg_u128(x + row * kStaticN + col_base);
       Float4Raw sx;
       sx.raw = raw_x[i];
       #pragma unroll
@@ -737,7 +1199,7 @@ void rmsnorm_fwd_contig_fp32_preload_w_kernel(
   }
 
   float const sum_sq = row_reduce_sum<ThreadsPerRow>(thread_sum_sq, workspace);
-  float const variance = sum_sq * (1.0f / static_cast<float>(N)) + eps;
+  float const variance = sum_sq * (1.0f / static_cast<float>(kStaticN)) + eps;
   float const rstd = rsqrt_fast_ptx(variance);
 
   if (valid_row) {
@@ -747,7 +1209,7 @@ void rmsnorm_fwd_contig_fp32_preload_w_kernel(
       int64_t const col_base = int64_t(vec) * kVec;
       Float4Raw sx;
       sx.raw = raw_x[i];
-      st_global_v4_f32(out + row * N + col_base,
+      st_global_v4_f32(out + row * kStaticN + col_base,
                        sx.elem[0] * rstd * sw[i].elem[0],
                        sx.elem[1] * rstd * sw[i].elem[1],
                        sx.elem[2] * rstd * sw[i].elem[2],
@@ -755,7 +1217,6 @@ void rmsnorm_fwd_contig_fp32_preload_w_kernel(
     }
   }
 }
-
 
 template <int ThreadsPerRow, int MaxVecs>
 __global__ __maxnreg__(142)
@@ -905,7 +1366,9 @@ template <typename T,
           int MaxVecs,
           bool CacheXSmem,
           int RegCacheVecs,
-          int TailSmemStartVec = 0>
+          int TailSmemStartVec = 0,
+          bool UseWeightPolicy = true,
+          bool PreloadWeight = false>
 __global__ void rmsnorm_fwd_cluster_kernel(
     T const* __restrict__ x,
     float const* __restrict__ weight,
@@ -918,6 +1381,9 @@ __global__ void rmsnorm_fwd_cluster_kernel(
   static_assert(TailSmemStartVec == 0 || RegCacheVecs <= TailSmemStartVec);
   constexpr int kVec = Vec128<T>::kElements;
   constexpr int64_t kSegmentCols = int64_t(ThreadsPerRow) * kVec * MaxVecs;
+  constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  constexpr int kClusterSumValues = kWarpsPerRow * ClusterN;
   constexpr bool kTailSmem = TailSmemStartVec > 0;
   constexpr int kTailSmemVecs = kTailSmem ? (MaxVecs - TailSmemStartVec) : 0;
   extern __shared__ unsigned char smem_raw[];
@@ -931,6 +1397,8 @@ __global__ void rmsnorm_fwd_cluster_kernel(
   float* workspace = align_t_ptr<float>(smem_ptr);
   smem_ptr = reinterpret_cast<unsigned char*>(workspace + 32);
   float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(cluster_sums + kClusterSumValues);
+  uint64_t* cluster_mbar = align_t_ptr<uint64_t>(smem_ptr);
 
   cg::cluster_group cluster = cg::this_cluster();
   int const rank = int(cluster.block_rank());
@@ -939,6 +1407,24 @@ __global__ void rmsnorm_fwd_cluster_kernel(
   int64_t const segment_base = int64_t(rank) * kSegmentCols;
   bool const valid_row = row < M;
   uint4 raw_x_cache[RegCacheVecs > 0 ? RegCacheVecs : 1];
+  Float4Raw weight_cache[PreloadWeight ? MaxVecs : 1];
+
+  if constexpr (PreloadWeight) {
+    if (valid_row) {
+      #pragma unroll
+      for (int i = 0; i < MaxVecs; ++i) {
+        int64_t const col_base =
+            segment_base + int64_t(lane + i * ThreadsPerRow) * kVec;
+        weight_cache[i].raw = ld_global_ca_u128(weight + col_base);
+      }
+    }
+  }
+
+  if (lane == 0) {
+    mbarrier_init_local(cluster_mbar, 1);
+  }
+  mbarrier_init_fence_cluster();
+  cluster_arrive_relaxed_inline();
 
   float thread_sum = 0.0f;
   if (valid_row) {
@@ -1030,19 +1516,38 @@ __global__ void rmsnorm_fwd_cluster_kernel(
     }
   }
 
-  float const slice_sum = row_reduce_sum<ThreadsPerRow>(thread_sum, workspace);
-  if (lane < ClusterN) {
-    st_shared_cluster_f32(cluster_sums + rank, slice_sum, lane);
+  int const lane32 = lane & 31;
+  int const warp = lane >> 5;
+  float const warp_sum = warp_reduce_sum_full(thread_sum);
+  cluster_wait_inline();
+  if (lane == 0) {
+    mbarrier_arrive_expect_tx_local(cluster_mbar, kClusterSumValues * sizeof(float));
   }
-  cluster_barrier_inline();
+  if (lane32 < ClusterN) {
+    st_async_shared_cluster_mbarrier_f32(cluster_sums + warp * ClusterN + rank, warp_sum,
+                                         cluster_mbar, lane32);
+  }
+  mbarrier_wait_parity_local(cluster_mbar, 0);
 
   float total = 0.0f;
   #pragma unroll
-  for (int i = 0; i < ClusterN; ++i) {
-    total += cluster_sums[i];
+  for (int i = 0; i < (kClusterSumValues + 31) / 32; ++i) {
+    int const idx = lane32 + i * 32;
+    if (idx < kClusterSumValues) {
+      total += cluster_sums[idx];
+    }
   }
-  float const variance = total * (1.0f / static_cast<float>(N)) + eps;
+  total = warp_reduce_sum_full(total);
+  float const variance = total * (1.0f / static_cast<float>(kStaticN)) + eps;
   float const rstd = rsqrt_fast_ptx(variance);
+
+  uint64_t weight_policy = 0;
+  if constexpr (sizeof(T) == 4 && UseWeightPolicy && !PreloadWeight) {
+    if ((lane & 31) == 0) {
+      weight_policy = createpolicy_evict_last_l2(weight, N * sizeof(float));
+    }
+    weight_policy = __shfl_sync(0xffffffff, weight_policy, 0);
+  }
 
   if (valid_row) {
     #pragma unroll
@@ -1078,18 +1583,22 @@ __global__ void rmsnorm_fwd_cluster_kernel(
       Float4Raw w0;
       Float4Raw w1;
       sx.raw = raw_x;
-      if constexpr (sizeof(T) == 2) {
+      if constexpr (PreloadWeight) {
+        w0 = weight_cache[i];
+      } else if constexpr (sizeof(T) == 2) {
         w0.raw = ld_global_ca_u128(weight + col_base);
         w1.raw = ld_global_ca_u128(weight + col_base + 4);
+      } else if constexpr (UseWeightPolicy) {
+        w0.raw = ld_global_nc_cache_hint_l2_256_u128(weight + col_base, weight_policy);
       } else {
         w0.raw = ld_global_ca_u128(weight + col_base);
       }
       if constexpr (sizeof(T) == 4) {
-        st_global_cs_v4_f32(out + row * N + col_base,
-                            sx.elem[0] * rstd * w0.elem[0],
-                            sx.elem[1] * rstd * w0.elem[1],
-                            sx.elem[2] * rstd * w0.elem[2],
-                            sx.elem[3] * rstd * w0.elem[3]);
+        float const y0 = sx.elem[0] * rstd * w0.elem[0];
+        float const y1 = sx.elem[1] * rstd * w0.elem[1];
+        float const y2 = sx.elem[2] * rstd * w0.elem[2];
+        float const y3 = sx.elem[3] * rstd * w0.elem[3];
+        st_global_v4_f32(out + row * N + col_base, y0, y1, y2, y3);
       } else {
         typename Vec128<T>::Storage sy;
         #pragma unroll
@@ -1099,6 +1608,396 @@ __global__ void rmsnorm_fwd_cluster_kernel(
           sy.elem[j] = from_float_t<T>(value * rstd * w);
         }
         st_global_u128(out + row * N + col_base, sy.raw);
+      }
+    }
+  }
+}
+
+template <typename T,
+          int ClusterN,
+          int ThreadsPerRow,
+          int MaxVecs,
+          bool ReloadFromSmem,
+          bool HasRstd>
+__global__ void rmsnorm_fwd_residual_cluster_kernel(
+    T const* __restrict__ x,
+    float const* __restrict__ weight,
+    T const* __restrict__ residual,
+    T* __restrict__ out,
+    T* __restrict__ residual_out,
+    float* __restrict__ rstd_out,
+    int64_t M,
+    int64_t N,
+    float eps) {
+  constexpr int kVec = Vec128<T>::kElements;
+  constexpr int64_t kSegmentCols = int64_t(ThreadsPerRow) * kVec * MaxVecs;
+  constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  constexpr int kClusterSumValues = kWarpsPerRow * ClusterN;
+  constexpr int kFusedVecsPerInputVec = kVec / 4;
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  T* x_smem = align_t_ptr<T>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(x_smem + kSegmentCols);
+  T* residual_smem = align_t_ptr<T>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(residual_smem + kSegmentCols);
+  float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(cluster_sums + kClusterSumValues);
+  uint64_t* cluster_mbar = align_t_ptr<uint64_t>(smem_ptr);
+
+  cg::cluster_group cluster = cg::this_cluster();
+  int const rank = int(cluster.block_rank());
+  int const lane = threadIdx.x;
+  int64_t const row = int64_t(blockIdx.x) / ClusterN;
+  int64_t const segment_base = int64_t(rank) * kSegmentCols;
+  bool const valid_row = row < M;
+
+  if constexpr (ClusterN > 1) {
+    if (lane == 0) {
+      mbarrier_init_local(cluster_mbar, 1);
+    }
+    mbarrier_init_fence_cluster();
+    cluster_arrive_relaxed_inline();
+  }
+
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const segment_col = int64_t(lane + i * ThreadsPerRow) * kVec;
+      int64_t const col_base = segment_base + segment_col;
+      cp_async_ca_shared_global_16(x_smem + segment_col, x + row * N + col_base);
+      cp_async_ca_shared_global_16(
+          residual_smem + segment_col, residual + row * N + col_base);
+    }
+  }
+  cp_async_commit_group();
+
+  constexpr int kWeightVecsPerInputVec = sizeof(T) == 2 ? 2 : 1;
+  Float4Raw weight_cache[MaxVecs * kWeightVecsPerInputVec];
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const col_base =
+          segment_base + int64_t(lane + i * ThreadsPerRow) * kVec;
+      weight_cache[i * kWeightVecsPerInputVec].raw =
+          ld_global_ca_u128(weight + col_base);
+      if constexpr (sizeof(T) == 2) {
+        weight_cache[i * 2 + 1].raw = ld_global_ca_u128(weight + col_base + 4);
+      }
+    }
+  }
+
+  cp_async_wait_group<0>();
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  float sum2 = 0.0f;
+  float sum3 = 0.0f;
+  Float4Raw fused_cache[ReloadFromSmem ? 1 : MaxVecs * kFusedVecsPerInputVec];
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const segment_col = int64_t(lane + i * ThreadsPerRow) * kVec;
+      int64_t const col_base = segment_base + segment_col;
+      typename Vec128<T>::Storage sx;
+      typename Vec128<T>::Storage sr;
+      typename Vec128<T>::Storage sres;
+      sx.raw = ld_shared_u128(x_smem + segment_col);
+      sr.raw = ld_shared_u128(residual_smem + segment_col);
+      if constexpr (kVec == 4) {
+        float const v0 = to_float_t<T>(sx.elem[0]) + to_float_t<T>(sr.elem[0]);
+        float const v1 = to_float_t<T>(sx.elem[1]) + to_float_t<T>(sr.elem[1]);
+        float const v2 = to_float_t<T>(sx.elem[2]) + to_float_t<T>(sr.elem[2]);
+        float const v3 = to_float_t<T>(sx.elem[3]) + to_float_t<T>(sr.elem[3]);
+        sres.elem[0] = from_float_t<T>(v0);
+        sres.elem[1] = from_float_t<T>(v1);
+        sres.elem[2] = from_float_t<T>(v2);
+        sres.elem[3] = from_float_t<T>(v3);
+        if constexpr (!ReloadFromSmem) {
+          fused_cache[i].elem[0] = v0;
+          fused_cache[i].elem[1] = v1;
+          fused_cache[i].elem[2] = v2;
+          fused_cache[i].elem[3] = v3;
+        }
+        sum0 = fma_ptx(v0, v0, sum0);
+        sum1 = fma_ptx(v1, v1, sum1);
+        sum2 = fma_ptx(v2, v2, sum2);
+        sum3 = fma_ptx(v3, v3, sum3);
+      } else {
+        float const v0 = to_float_t<T>(sx.elem[0]) + to_float_t<T>(sr.elem[0]);
+        float const v1 = to_float_t<T>(sx.elem[1]) + to_float_t<T>(sr.elem[1]);
+        float const v2 = to_float_t<T>(sx.elem[2]) + to_float_t<T>(sr.elem[2]);
+        float const v3 = to_float_t<T>(sx.elem[3]) + to_float_t<T>(sr.elem[3]);
+        float const v4 = to_float_t<T>(sx.elem[4]) + to_float_t<T>(sr.elem[4]);
+        float const v5 = to_float_t<T>(sx.elem[5]) + to_float_t<T>(sr.elem[5]);
+        float const v6 = to_float_t<T>(sx.elem[6]) + to_float_t<T>(sr.elem[6]);
+        float const v7 = to_float_t<T>(sx.elem[7]) + to_float_t<T>(sr.elem[7]);
+        sres.elem[0] = from_float_t<T>(v0);
+        sres.elem[1] = from_float_t<T>(v1);
+        sres.elem[2] = from_float_t<T>(v2);
+        sres.elem[3] = from_float_t<T>(v3);
+        sres.elem[4] = from_float_t<T>(v4);
+        sres.elem[5] = from_float_t<T>(v5);
+        sres.elem[6] = from_float_t<T>(v6);
+        sres.elem[7] = from_float_t<T>(v7);
+        if constexpr (!ReloadFromSmem) {
+          fused_cache[i * 2].elem[0] = v0;
+          fused_cache[i * 2].elem[1] = v1;
+          fused_cache[i * 2].elem[2] = v2;
+          fused_cache[i * 2].elem[3] = v3;
+          fused_cache[i * 2 + 1].elem[0] = v4;
+          fused_cache[i * 2 + 1].elem[1] = v5;
+          fused_cache[i * 2 + 1].elem[2] = v6;
+          fused_cache[i * 2 + 1].elem[3] = v7;
+        }
+        sum0 = fma_ptx(v0, v0, sum0);
+        sum1 = fma_ptx(v1, v1, sum1);
+        sum2 = fma_ptx(v2, v2, sum2);
+        sum3 = fma_ptx(v3, v3, sum3);
+        sum0 = fma_ptx(v4, v4, sum0);
+        sum1 = fma_ptx(v5, v5, sum1);
+        sum2 = fma_ptx(v6, v6, sum2);
+        sum3 = fma_ptx(v7, v7, sum3);
+      }
+      st_global_u128(residual_out + row * N + col_base, sres.raw);
+    }
+  }
+
+  float const thread_sum = (sum0 + sum1) + (sum2 + sum3);
+  float total = 0.0f;
+  if constexpr (ClusterN == 1) {
+    total = row_reduce_sum<ThreadsPerRow>(thread_sum, cluster_sums);
+  } else {
+    int const lane32 = lane & 31;
+    int const warp = lane >> 5;
+    float const warp_sum = warp_reduce_sum_full(thread_sum);
+    cluster_wait_inline();
+    if (lane == 0) {
+      mbarrier_arrive_expect_tx_local(cluster_mbar, kClusterSumValues * sizeof(float));
+    }
+    if (lane32 < ClusterN) {
+      st_async_shared_cluster_mbarrier_f32(cluster_sums + warp * ClusterN + rank, warp_sum,
+                                           cluster_mbar, lane32);
+    }
+    mbarrier_wait_parity_local(cluster_mbar, 0);
+
+    #pragma unroll
+    for (int i = 0; i < (kClusterSumValues + 31) / 32; ++i) {
+      int const idx = lane32 + i * 32;
+      if (idx < kClusterSumValues) {
+        total += cluster_sums[idx];
+      }
+    }
+    total = warp_reduce_sum_full(total);
+  }
+  float const rstd = rsqrt_fast_ptx(total * (1.0f / static_cast<float>(kStaticN)) + eps);
+  if constexpr (HasRstd) {
+    if (valid_row && rank == 0 && lane == 0) {
+      rstd_out[row] = rstd;
+    }
+  }
+
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const segment_col = int64_t(lane + i * ThreadsPerRow) * kVec;
+      int64_t const col_base = segment_base + segment_col;
+      typename Vec128<T>::Storage sy;
+      Float4Raw fused0;
+      Float4Raw fused1;
+      if constexpr (ReloadFromSmem) {
+        typename Vec128<T>::Storage sx;
+        typename Vec128<T>::Storage sr;
+        sx.raw = ld_shared_u128(x_smem + segment_col);
+        sr.raw = ld_shared_u128(residual_smem + segment_col);
+        #pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          float const value = to_float_t<T>(sx.elem[j]) + to_float_t<T>(sr.elem[j]);
+          if (j < 4) {
+            fused0.elem[j] = value;
+          } else {
+            fused1.elem[j - 4] = value;
+          }
+        }
+      } else {
+        fused0 = fused_cache[i * kFusedVecsPerInputVec];
+        if constexpr (kVec == 8) {
+          fused1 = fused_cache[i * 2 + 1];
+        }
+      }
+      Float4Raw const w0 = weight_cache[i * kWeightVecsPerInputVec];
+      Float4Raw w1;
+      if constexpr (sizeof(T) == 2) {
+        w1 = weight_cache[i * 2 + 1];
+      }
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const value = j < 4 ? fused0.elem[j] : fused1.elem[j - 4];
+        float const w = sizeof(T) == 2 ? (j < 4 ? w0.elem[j] : w1.elem[j - 4])
+                                      : w0.elem[j];
+        sy.elem[j] = from_float_t<T>(value * rstd * w);
+      }
+      st_global_u128(out + row * N + col_base, sy.raw);
+    }
+  }
+}
+
+template <int ClusterN,
+          int ThreadsPerRow,
+          int NumThreads,
+          int MaxVecs,
+          bool HasRstd,
+          bool UseCgLoads = true,
+          bool EarlyResidualStore = true>
+__global__ __launch_bounds__(NumThreads, 1)
+void rmsnorm_fwd_residual_fp32_cluster_reg_kernel(
+    float const* __restrict__ x,
+    float const* __restrict__ weight,
+    float const* __restrict__ residual,
+    float* __restrict__ out,
+    float* __restrict__ residual_out,
+    float* __restrict__ rstd_out,
+    int64_t M,
+    int64_t N,
+    float eps) {
+  constexpr int kVec = Vec128<float>::kElements;
+  constexpr int64_t kSegmentCols =
+      int64_t(ThreadsPerRow) * kVec * MaxVecs;
+  constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  constexpr int kRowsPerBlock = NumThreads / ThreadsPerRow;
+  constexpr int kClusterSumValues =
+      kRowsPerBlock * kWarpsPerRow * ClusterN;
+  static_assert(NumThreads % ThreadsPerRow == 0);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  float* workspace = align_t_ptr<float>(smem_ptr);
+  smem_ptr =
+      reinterpret_cast<unsigned char*>(workspace + kRowsPerBlock * 32);
+  float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr =
+      reinterpret_cast<unsigned char*>(cluster_sums + kClusterSumValues);
+  uint64_t* cluster_mbar = align_t_ptr<uint64_t>(smem_ptr);
+
+  int const tid = threadIdx.x;
+  int const row_group = tid / ThreadsPerRow;
+  int const lane = tid - row_group * ThreadsPerRow;
+  int const rank = ClusterN == 1 ? 0 : int(blockIdx.x) % ClusterN;
+  int64_t const row =
+      (int64_t(blockIdx.x) / ClusterN) * kRowsPerBlock + row_group;
+  int64_t const segment_base = int64_t(rank) * kSegmentCols;
+  bool const valid_row = row < M;
+
+  if constexpr (ClusterN > 1) {
+    if (tid == 0) {
+      mbarrier_init_local(cluster_mbar, 1);
+    }
+    mbarrier_init_fence_cluster();
+    cluster_arrive_relaxed_inline();
+  }
+
+  Float4Raw fused[MaxVecs];
+  Float4Raw weight_cache[MaxVecs];
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  float sum2 = 0.0f;
+  float sum3 = 0.0f;
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const col_base =
+          segment_base + int64_t(lane + i * ThreadsPerRow) * kVec;
+      Float4Raw sx;
+      Float4Raw sr;
+      if constexpr (UseCgLoads) {
+        sx.raw = ld_global_cg_u128(x + row * kStaticN + col_base);
+        sr.raw =
+            ld_global_cg_u128(residual + row * kStaticN + col_base);
+      } else {
+        sx.raw = ld_global_u128(x + row * kStaticN + col_base);
+        sr.raw = ld_global_u128(residual + row * kStaticN + col_base);
+      }
+      weight_cache[i].raw = ld_global_ca_u128(weight + col_base);
+      fused[i].elem[0] = sx.elem[0] + sr.elem[0];
+      fused[i].elem[1] = sx.elem[1] + sr.elem[1];
+      fused[i].elem[2] = sx.elem[2] + sr.elem[2];
+      fused[i].elem[3] = sx.elem[3] + sr.elem[3];
+      sum0 = fma_ptx(fused[i].elem[0], fused[i].elem[0], sum0);
+      sum1 = fma_ptx(fused[i].elem[1], fused[i].elem[1], sum1);
+      sum2 = fma_ptx(fused[i].elem[2], fused[i].elem[2], sum2);
+      sum3 = fma_ptx(fused[i].elem[3], fused[i].elem[3], sum3);
+      if constexpr (EarlyResidualStore) {
+        st_global_v4_f32(
+            residual_out + row * kStaticN + col_base,
+            fused[i].elem[0],
+            fused[i].elem[1],
+            fused[i].elem[2],
+            fused[i].elem[3]);
+      }
+    }
+  }
+
+  float const thread_sum = (sum0 + sum1) + (sum2 + sum3);
+  float total = 0.0f;
+  if constexpr (ClusterN == 1) {
+    total = row_reduce_sum<ThreadsPerRow>(
+        thread_sum, workspace + row_group * 32);
+  } else {
+    int const lane_in_warp = lane & 31;
+    int const warp_in_row = lane >> 5;
+    float const warp_sum = warp_reduce_sum_full(thread_sum);
+    cluster_wait_inline();
+    if (tid == 0) {
+      mbarrier_arrive_expect_tx_local(
+          cluster_mbar, kClusterSumValues * int(sizeof(float)));
+    }
+    if (lane_in_warp < ClusterN) {
+      st_async_shared_cluster_mbarrier_f32(
+          cluster_sums +
+              (row_group * kWarpsPerRow + warp_in_row) * ClusterN + rank,
+          warp_sum,
+          cluster_mbar,
+          lane_in_warp);
+    }
+    mbarrier_wait_parity_local(cluster_mbar, 0);
+    #pragma unroll
+    for (int i = 0; i < (kWarpsPerRow * ClusterN + 31) / 32; ++i) {
+      int const idx = lane_in_warp + i * 32;
+      if (idx < kWarpsPerRow * ClusterN) {
+        total += cluster_sums[
+            row_group * kWarpsPerRow * ClusterN + idx];
+      }
+    }
+    total = warp_reduce_sum_full(total);
+  }
+
+  float const rstd =
+      rsqrt_fast_ptx(total * (1.0f / static_cast<float>(kStaticN)) + eps);
+  if constexpr (HasRstd) {
+    if (valid_row && rank == 0 && lane == 0) {
+      rstd_out[row] = rstd;
+    }
+  }
+
+  if (valid_row) {
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const col_base =
+          segment_base + int64_t(lane + i * ThreadsPerRow) * kVec;
+      Float4Raw const value = fused[i];
+      Float4Raw const w = weight_cache[i];
+      st_global_v4_f32(out + row * kStaticN + col_base,
+                       value.elem[0] * rstd * w.elem[0],
+                       value.elem[1] * rstd * w.elem[1],
+                       value.elem[2] * rstd * w.elem[2],
+                       value.elem[3] * rstd * w.elem[3]);
+      if constexpr (!EarlyResidualStore) {
+        st_global_v4_f32(residual_out + row * kStaticN + col_base,
+                         value.elem[0],
+                         value.elem[1],
+                         value.elem[2],
+                         value.elem[3]);
       }
     }
   }
@@ -1488,7 +2387,8 @@ void rmsnorm_bwd_contig_partial_kernel(
         sx.raw = raw_x[i];
         sdout.raw = raw_dout[i];
         if constexpr (HasDresidualOut) {
-          sdres.raw = ld_global_cg_u128(dresidual_out + row * row_stride + col_base);
+          sdres.raw =
+              ld_global_cg_u128(dresidual_out + row * row_stride + col_base);
         }
         #pragma unroll
         for (int j = 0; j < kVec; ++j) {
@@ -1695,6 +2595,65 @@ __global__ void rmsnorm_reduce_dw_partial_tile16_kernel(
     }
     dw[col] = total;
   }
+}
+
+template <int TileCols, int NumThreads>
+__global__ void rmsnorm_reduce_dw_partial_wide_tile_kernel(
+    float const* __restrict__ dw_partial,
+    float* __restrict__ dw,
+    int64_t partial_count,
+    int64_t N) {
+  static_assert(TileCols >= 64 && TileCols <= 128);
+  static_assert(TileCols % 16 == 0);
+  static_assert(NumThreads % TileCols == 0);
+  constexpr int kGroups = NumThreads / TileCols;
+  extern __shared__ float workspace[];
+  int const lane_col = threadIdx.x % TileCols;
+  int const lane_group = threadIdx.x / TileCols;
+  int64_t const col = int64_t(blockIdx.x) * TileCols + lane_col;
+
+  float thread_sum = 0.0f;
+  if (col < N) {
+    int64_t p = lane_group;
+    for (; p + 3 * kGroups < partial_count; p += 4 * kGroups) {
+      thread_sum += dw_partial[p * N + col];
+      thread_sum += dw_partial[(p + kGroups) * N + col];
+      thread_sum += dw_partial[(p + 2 * kGroups) * N + col];
+      thread_sum += dw_partial[(p + 3 * kGroups) * N + col];
+    }
+    for (; p < partial_count; p += kGroups) {
+      thread_sum += dw_partial[p * N + col];
+    }
+  }
+  workspace[lane_group * TileCols + lane_col] = thread_sum;
+  __syncthreads();
+
+  if (lane_group == 0 && col < N) {
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kGroups; ++i) {
+      total += workspace[i * TileCols + lane_col];
+    }
+    dw[col] = total;
+  }
+}
+
+__global__ void rmsnorm_reduce_dw_partial_16384x48_kernel(
+    float const* __restrict__ dw_partial,
+    float* __restrict__ dw,
+    int64_t,
+    int64_t) {
+  constexpr int kN = 16384;
+  constexpr int kTileCols = 256;
+  constexpr int kPartialCount = 48;
+  int const col = int(blockIdx.x) * kTileCols + threadIdx.x;
+
+  float total = 0.0f;
+  #pragma unroll
+  for (int p = 0; p < kPartialCount; ++p) {
+    total += dw_partial[p * kN + col];
+  }
+  dw[col] = total;
 }
 
 template <typename T,
@@ -2546,7 +3505,8 @@ template <typename T,
           int ThreadsPerRow,
           int MaxVecs,
           int StaticN = 0,
-          bool HasDresidualOut = false>
+          bool HasDresidualOut = false,
+          bool StageDresidual = HasDresidualOut>
 __global__ void rmsnorm_bwd_contig_cp_async_kernel(
     T const* __restrict__ x,
     float const* __restrict__ weight,
@@ -2560,7 +3520,9 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
   constexpr int kVec = Vec128<T>::kElements;
   constexpr int kTileVecs = ThreadsPerRow * MaxVecs;
   constexpr bool kStaticN = StaticN > 0;
-  constexpr bool kEarlyIssueNextRow = StaticN == 4096 || StaticN == 16384 ||
+  constexpr bool kTwoGroupPipeline = StaticN == 8192 && sizeof(T) == 2;
+  constexpr bool kEarlyIssueNextRow = StaticN == 512 || StaticN == 4096 ||
+                                      StaticN == 16384 ||
                                       (StaticN == 8192 && sizeof(T) == 4);
   int64_t const row_stride = kStaticN ? int64_t(StaticN) : N;
   float const inv_n = kStaticN ? (1.0f / static_cast<float>(StaticN))
@@ -2572,24 +3534,101 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
   uint4* dout_smem = align_t_ptr<uint4>(smem_ptr);
   smem_ptr = reinterpret_cast<unsigned char*>(dout_smem + 2 * kTileVecs);
   uint4* dres_smem = nullptr;
-  if constexpr (HasDresidualOut) {
+  if constexpr (HasDresidualOut && StageDresidual) {
     dres_smem = align_t_ptr<uint4>(smem_ptr);
     smem_ptr = reinterpret_cast<unsigned char*>(dres_smem + 2 * kTileVecs);
   }
   float* workspace = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(workspace + 32);
+  uint64_t* bulk_mbar = align_t_ptr<uint64_t>(smem_ptr);
 
   int const lane = threadIdx.x;
   int64_t const partial_id = int64_t(blockIdx.x);
   int64_t const partial_count = int64_t(gridDim.x);
+
+  if constexpr (kTwoGroupPipeline) {
+    if (lane == 0) {
+      mbarrier_init_local(bulk_mbar, 1);
+      mbarrier_init_local(bulk_mbar + 1, 1);
+    }
+    mbarrier_init_fence_cluster();
+    __syncthreads();
+  }
+
+  auto issue_row = [&](int64_t row, int stage) {
+    if constexpr (kTwoGroupPipeline) {
+      constexpr uint32_t kTileBytes =
+          uint32_t(kTileVecs * int(sizeof(uint4)));
+      static_assert(kTileBytes == 16 * 1024);
+      if (lane == 0) {
+        mbarrier_arrive_expect_tx_local(
+            bulk_mbar + stage,
+            (2 + int(HasDresidualOut && StageDresidual)) * kTileBytes);
+        cp_async_bulk_shared_global(
+            x_smem + stage * kTileVecs,
+            x + row * row_stride,
+            kTileBytes,
+            bulk_mbar + stage);
+        cp_async_bulk_shared_global(
+            dout_smem + stage * kTileVecs,
+            dout + row * row_stride,
+            kTileBytes,
+            bulk_mbar + stage);
+        if constexpr (HasDresidualOut && StageDresidual) {
+          cp_async_bulk_shared_global(
+              dres_smem + stage * kTileVecs,
+              dresidual_out + row * row_stride,
+              kTileBytes,
+              bulk_mbar + stage);
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int i = 0; i < MaxVecs; ++i) {
+        int const vec = lane + i * ThreadsPerRow;
+        int64_t const col_base = int64_t(vec) * kVec;
+        cp_async_ca_shared_global_16(
+            x_smem + stage * kTileVecs + vec, x + row * row_stride + col_base);
+        cp_async_ca_shared_global_16(
+            dout_smem + stage * kTileVecs + vec, dout + row * row_stride + col_base);
+        if constexpr (HasDresidualOut && StageDresidual) {
+          cp_async_ca_shared_global_16(dres_smem + stage * kTileVecs + vec,
+                                       dresidual_out + row * row_stride + col_base);
+        }
+      }
+      cp_async_commit_group();
+    }
+  };
+
+  int64_t row = partial_id;
+  bool valid_row = row < M;
+  int stage = 0;
+  if constexpr (kTwoGroupPipeline) {
+    if (valid_row) {
+      issue_row(row, stage);
+      int64_t const next_row = row + partial_count;
+      if (next_row < M) {
+        issue_row(next_row, stage ^ 1);
+      }
+    }
+  }
 
   Float4Raw w0[MaxVecs];
   Float4Raw w1[sizeof(T) == 2 ? MaxVecs : 1];
   #pragma unroll
   for (int i = 0; i < MaxVecs; ++i) {
     int64_t const col_base = int64_t(lane + i * ThreadsPerRow) * kVec;
-    w0[i].raw = ld_global_ca_u128(weight + col_base);
+    if constexpr (kTwoGroupPipeline) {
+      w0[i].raw = ld_global_u128(weight + col_base);
+    } else {
+      w0[i].raw = ld_global_ca_u128(weight + col_base);
+    }
     if constexpr (sizeof(T) == 2) {
-      w1[i].raw = ld_global_ca_u128(weight + col_base + 4);
+      if constexpr (kTwoGroupPipeline) {
+        w1[i].raw = ld_global_u128(weight + col_base + 4);
+      } else {
+        w1[i].raw = ld_global_ca_u128(weight + col_base + 4);
+      }
     }
   }
 
@@ -2599,40 +3638,37 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
     dw_accum[i] = 0.0f;
   }
 
-  auto issue_row = [&](int64_t row, int stage) {
-    #pragma unroll
-    for (int i = 0; i < MaxVecs; ++i) {
-      int const vec = lane + i * ThreadsPerRow;
-      int64_t const col_base = int64_t(vec) * kVec;
-      cp_async_ca_shared_global_16(
-          x_smem + stage * kTileVecs + vec, x + row * row_stride + col_base);
-      cp_async_ca_shared_global_16(
-          dout_smem + stage * kTileVecs + vec, dout + row * row_stride + col_base);
-      if constexpr (HasDresidualOut) {
-        cp_async_ca_shared_global_16(dres_smem + stage * kTileVecs + vec,
-                                     dresidual_out + row * row_stride + col_base);
-      }
+  if constexpr (!kTwoGroupPipeline) {
+    if (valid_row) {
+      issue_row(row, stage);
     }
-    cp_async_commit_group();
-  };
-
-  int64_t row = partial_id;
-  bool valid_row = row < M;
-  int stage = 0;
-  if (valid_row) {
-    issue_row(row, stage);
   }
 
+  uint32_t bulk_phase0 = 0;
+  uint32_t bulk_phase1 = 0;
   while (valid_row) {
-    cp_async_wait_group<0>();
+    int64_t const next_row = row + partial_count;
+    bool const has_next = next_row < M;
+    if constexpr (kTwoGroupPipeline) {
+      uint32_t const bulk_phase = stage == 0 ? bulk_phase0 : bulk_phase1;
+      if (lane == 0) {
+        mbarrier_wait_parity_local(bulk_mbar + stage, bulk_phase);
+      }
+      __syncthreads();
+      if (stage == 0) {
+        bulk_phase0 ^= 1;
+      } else {
+        bulk_phase1 ^= 1;
+      }
+    } else {
+      cp_async_wait_group<0>();
+    }
 
     uint4 raw_x[MaxVecs];
     float const rstd = rstd_in[row];
     float thread_dot = 0.0f;
-    int64_t const next_row = row + partial_count;
-    bool const has_next = next_row < M;
     int const next_stage = stage ^ 1;
-    if constexpr (kEarlyIssueNextRow) {
+    if constexpr (!kTwoGroupPipeline && kEarlyIssueNextRow) {
       if (has_next) {
         issue_row(next_row, next_stage);
       }
@@ -2658,7 +3694,7 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
       }
     }
 
-    if constexpr (!kEarlyIssueNextRow) {
+    if constexpr (!kTwoGroupPipeline && !kEarlyIssueNextRow) {
       if (has_next) {
         issue_row(next_row, next_stage);
       }
@@ -2679,7 +3715,12 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
       sx.raw = raw_x[i];
       sdout.raw = dout_smem[stage * kTileVecs + vec];
       if constexpr (HasDresidualOut) {
-        sdres.raw = dres_smem[stage * kTileVecs + vec];
+        if constexpr (StageDresidual) {
+          sdres.raw = dres_smem[stage * kTileVecs + vec];
+        } else {
+          sdres.raw =
+              ld_global_cg_u128(dresidual_out + row * row_stride + col_base);
+        }
       }
       #pragma unroll
       for (int j = 0; j < kVec; ++j) {
@@ -2697,6 +3738,13 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
       st_global_u128(dx + row * row_stride + col_base, sdx.raw);
     }
 
+    if constexpr (kTwoGroupPipeline) {
+      int64_t const future_row = next_row + partial_count;
+      if (future_row < M) {
+        __syncthreads();
+        issue_row(future_row, stage);
+      }
+    }
     row = next_row;
     valid_row = has_next;
     stage = next_stage;
@@ -2733,6 +3781,1268 @@ __global__ void rmsnorm_bwd_contig_cp_async_kernel(
   }
 }
 
+template <typename T>
+__global__ __launch_bounds__(128, 8)
+void rmsnorm_bwd_contig_half_512_two_row_residual_kernel(
+    T const* __restrict__ x,
+    float const* __restrict__ weight,
+    T const* __restrict__ dout,
+    float const* __restrict__ rstd_in,
+    T* __restrict__ dx,
+    T const* __restrict__ dresidual_out,
+    float* __restrict__ dw_partial,
+    int64_t M,
+    int64_t N) {
+  static_assert(sizeof(T) == 2);
+  constexpr int kThreadsPerRow = 64;
+  constexpr int kRowsPerBlock = 2;
+  constexpr int kNumThreads = kThreadsPerRow * kRowsPerBlock;
+  constexpr int kStages = 3;
+  constexpr int kVec = Vec128<T>::kElements;
+  constexpr int kStaticN = 512;
+  constexpr int kStageVecs = kNumThreads;
+  constexpr float kInvN = 1.0f / static_cast<float>(kStaticN);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  uint4* x_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(x_smem + kStages * kStageVecs);
+  uint4* dout_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(dout_smem + kStages * kStageVecs);
+  float* workspace = align_t_ptr<float>(smem_ptr);
+
+  int const tid = threadIdx.x;
+  int const row_group = tid / kThreadsPerRow;
+  int const lane = tid % kThreadsPerRow;
+  int64_t const partial_id = int64_t(blockIdx.x);
+  int64_t const partial_count = int64_t(gridDim.x);
+  int64_t const group_count = (M + kRowsPerBlock - 1) / kRowsPerBlock;
+  int64_t const col_base = int64_t(lane) * kVec;
+
+  Float4Raw w0;
+  Float4Raw w1;
+  w0.raw = ld_global_ca_u128(weight + col_base);
+  w1.raw = ld_global_ca_u128(weight + col_base + 4);
+
+  float dw_accum[kVec];
+  #pragma unroll
+  for (int j = 0; j < kVec; ++j) {
+    dw_accum[j] = 0.0f;
+  }
+
+  auto issue_group = [&](int64_t group, int stage) {
+    int64_t const row = group * kRowsPerBlock + row_group;
+    int const smem_vec = stage * kStageVecs + tid;
+    if (row < M) {
+      cp_async_ca_shared_global_16(
+          x_smem + smem_vec, x + row * kStaticN + col_base);
+      cp_async_ca_shared_global_16(
+          dout_smem + smem_vec, dout + row * kStaticN + col_base);
+    } else {
+      uint4 const zero = make_uint4(0, 0, 0, 0);
+      x_smem[smem_vec] = zero;
+      dout_smem[smem_vec] = zero;
+    }
+    cp_async_commit_group();
+  };
+
+  #pragma unroll
+  for (int prefetch = 0; prefetch < kStages - 1; ++prefetch) {
+    issue_group(partial_id + int64_t(prefetch) * partial_count, prefetch);
+  }
+
+  int64_t group = partial_id;
+  int stage = 0;
+  while (group < group_count) {
+    issue_group(group + int64_t(kStages - 1) * partial_count,
+                (stage + kStages - 1) % kStages);
+
+    int64_t const row = group * kRowsPerBlock + row_group;
+    bool const valid_row = row < M;
+    uint4 raw_dres = make_uint4(0, 0, 0, 0);
+    float rstd = 0.0f;
+    if (valid_row) {
+      raw_dres =
+          ld_global_u128(dresidual_out + row * kStaticN + col_base);
+      rstd = load_warp_uniform(rstd_in, row);
+    }
+
+    cp_async_wait_group<kStages - 1>();
+    int const smem_vec = stage * kStageVecs + tid;
+    typename Vec128<T>::Storage sx;
+    typename Vec128<T>::Storage sdout;
+    sx.raw = ld_shared_u128(x_smem + smem_vec);
+    sdout.raw = ld_shared_u128(dout_smem + smem_vec);
+
+    float thread_dot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      float const x_hat = to_float_t<T>(sx.elem[j]) * rstd;
+      float const dout_val = to_float_t<T>(sdout.elem[j]);
+      float const w = j < 4 ? w0.elem[j] : w1.elem[j - 4];
+      thread_dot = fma_ptx(x_hat, dout_val * w, thread_dot);
+    }
+
+    float const row_dot =
+        row_reduce_sum<kThreadsPerRow>(thread_dot, workspace);
+    float const mean = row_dot * kInvN;
+
+    sx.raw = ld_shared_u128(x_smem + smem_vec);
+    sdout.raw = ld_shared_u128(dout_smem + smem_vec);
+    typename Vec128<T>::Storage sdres;
+    typename Vec128<T>::Storage sdx;
+    sdres.raw = raw_dres;
+    #pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      float const x_hat = to_float_t<T>(sx.elem[j]) * rstd;
+      float const dout_val = to_float_t<T>(sdout.elem[j]);
+      float const w = j < 4 ? w0.elem[j] : w1.elem[j - 4];
+      float grad = fma_ptx(-x_hat, mean, dout_val * w) * rstd;
+      grad += to_float_t<T>(sdres.elem[j]);
+      sdx.elem[j] = from_float_t<T>(grad);
+      dw_accum[j] = fma_ptx(dout_val, x_hat, dw_accum[j]);
+    }
+    if (valid_row) {
+      st_global_cs_u128(dx + row * kStaticN + col_base, sdx.raw);
+    }
+
+    group += partial_count;
+    stage = (stage + 1) % kStages;
+  }
+
+  cp_async_wait_group<0>();
+  __syncthreads();
+  float* other_dw = reinterpret_cast<float*>(x_smem);
+  if (row_group == 1) {
+    #pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      other_dw[j * kThreadsPerRow + lane] = dw_accum[j];
+    }
+  }
+  __syncthreads();
+  if (row_group == 0) {
+    #pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      dw_accum[j] += other_dw[j * kThreadsPerRow + lane];
+    }
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base,
+                     dw_accum[0],
+                     dw_accum[1],
+                     dw_accum[2],
+                     dw_accum[3]);
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base + 4,
+                     dw_accum[4],
+                     dw_accum[5],
+                     dw_accum[6],
+                     dw_accum[7]);
+  }
+}
+
+
+template <typename T>
+__global__ void rmsnorm_bwd_contig_half_8192_reload_residual_kernel(
+    T const* __restrict__ x,
+    float const* __restrict__ weight,
+    T const* __restrict__ dout,
+    float const* __restrict__ rstd_in,
+    T* __restrict__ dx,
+    T const* __restrict__ dresidual_out,
+    float* __restrict__ dw_partial,
+    int64_t M,
+    int64_t N) {
+  static_assert(sizeof(T) == 2);
+  constexpr int kThreadsPerRow = 256;
+  constexpr int kMaxVecs = 4;
+  constexpr int kVec = Vec128<T>::kElements;
+  constexpr int kTileVecs = kThreadsPerRow * kMaxVecs;
+  constexpr int kStaticN = 8192;
+  constexpr float kInvN = 1.0f / static_cast<float>(kStaticN);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  uint4* x_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(x_smem + 2 * kTileVecs);
+  uint4* dout_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(dout_smem + 2 * kTileVecs);
+  float* workspace = align_t_ptr<float>(smem_ptr);
+
+  int const lane = threadIdx.x;
+  int64_t const partial_id = int64_t(blockIdx.x);
+  int64_t const partial_count = int64_t(gridDim.x);
+
+  Float4Raw w0[kMaxVecs];
+  Float4Raw w1[kMaxVecs];
+  #pragma unroll
+  for (int i = 0; i < kMaxVecs; ++i) {
+    int64_t const col_base = int64_t(lane + i * kThreadsPerRow) * kVec;
+    w0[i].raw = ld_global_ca_u128(weight + col_base);
+    w1[i].raw = ld_global_ca_u128(weight + col_base + 4);
+  }
+
+  float dw_accum[kMaxVecs * kVec];
+  #pragma unroll
+  for (int i = 0; i < kMaxVecs * kVec; ++i) {
+    dw_accum[i] = 0.0f;
+  }
+
+  auto issue_row = [&](int64_t row, int stage) {
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane + i * kThreadsPerRow;
+      int64_t const col_base = int64_t(vec) * kVec;
+      cp_async_ca_shared_global_16(
+          x_smem + stage * kTileVecs + vec,
+          x + row * kStaticN + col_base);
+      cp_async_ca_shared_global_16(
+          dout_smem + stage * kTileVecs + vec,
+          dout + row * kStaticN + col_base);
+    }
+  };
+
+  int64_t row = partial_id;
+  if (row < M) {
+    issue_row(row, 0);
+    cp_async_commit_group();
+  }
+
+  int stage = 0;
+  while (row < M) {
+    int64_t const next_row = row + partial_count;
+    bool const has_next = next_row < M;
+    int const next_stage = stage ^ 1;
+    if (has_next) {
+      issue_row(next_row, next_stage);
+    }
+
+    uint4 raw_dres[kMaxVecs];
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int64_t const col_base = int64_t(lane + i * kThreadsPerRow) * kVec;
+      raw_dres[i] =
+          ld_global_cg_u128(dresidual_out + row * kStaticN + col_base);
+    }
+
+    cp_async_commit_group();
+    cp_async_wait_group<1>();
+
+    float const rstd = load_warp_uniform(rstd_in, row);
+    float thread_dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane + i * kThreadsPerRow;
+      typename Vec128<T>::Storage sx;
+      typename Vec128<T>::Storage sdout;
+      sx.raw = ld_shared_u128(x_smem + stage * kTileVecs + vec);
+      sdout.raw = ld_shared_u128(dout_smem + stage * kTileVecs + vec);
+      float const x_hat0 = to_float_t<T>(sx.elem[0]) * rstd;
+      float const x_hat1 = to_float_t<T>(sx.elem[1]) * rstd;
+      float const x_hat2 = to_float_t<T>(sx.elem[2]) * rstd;
+      float const x_hat3 = to_float_t<T>(sx.elem[3]) * rstd;
+      float const x_hat4 = to_float_t<T>(sx.elem[4]) * rstd;
+      float const x_hat5 = to_float_t<T>(sx.elem[5]) * rstd;
+      float const x_hat6 = to_float_t<T>(sx.elem[6]) * rstd;
+      float const x_hat7 = to_float_t<T>(sx.elem[7]) * rstd;
+      thread_dot = fma_ptx(
+          x_hat0, to_float_t<T>(sdout.elem[0]) * w0[i].elem[0], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat1, to_float_t<T>(sdout.elem[1]) * w0[i].elem[1], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat2, to_float_t<T>(sdout.elem[2]) * w0[i].elem[2], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat3, to_float_t<T>(sdout.elem[3]) * w0[i].elem[3], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat4, to_float_t<T>(sdout.elem[4]) * w1[i].elem[0], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat5, to_float_t<T>(sdout.elem[5]) * w1[i].elem[1], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat6, to_float_t<T>(sdout.elem[6]) * w1[i].elem[2], thread_dot);
+      thread_dot = fma_ptx(
+          x_hat7, to_float_t<T>(sdout.elem[7]) * w1[i].elem[3], thread_dot);
+    }
+
+    float const row_dot =
+        row_reduce_sum<kThreadsPerRow>(thread_dot, workspace);
+    float const mean_rstd = row_dot * kInvN * rstd;
+
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane + i * kThreadsPerRow;
+      int64_t const col_base = int64_t(vec) * kVec;
+      typename Vec128<T>::Storage sx;
+      typename Vec128<T>::Storage sdout;
+      typename Vec128<T>::Storage sdres;
+      typename Vec128<T>::Storage sdx;
+      sx.raw = ld_shared_u128(x_smem + stage * kTileVecs + vec);
+      sdout.raw = ld_shared_u128(dout_smem + stage * kTileVecs + vec);
+      sdres.raw = raw_dres[i];
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const x_hat = to_float_t<T>(sx.elem[j]) * rstd;
+        float const dout_val = to_float_t<T>(sdout.elem[j]);
+        float const w = j < 4 ? w0[i].elem[j] : w1[i].elem[j - 4];
+        float const wdy = dout_val * w;
+        float grad = fma_ptx(-x_hat, mean_rstd, wdy * rstd);
+        grad += to_float_t<T>(sdres.elem[j]);
+        sdx.elem[j] = from_float_t<T>(grad);
+        dw_accum[i * kVec + j] =
+            fma_ptx(dout_val, x_hat, dw_accum[i * kVec + j]);
+      }
+      st_global_cs_u128(dx + row * kStaticN + col_base, sdx.raw);
+    }
+
+    row = next_row;
+    stage = next_stage;
+  }
+
+  #pragma unroll
+  for (int i = 0; i < kMaxVecs; ++i) {
+    int64_t const col_base = int64_t(lane + i * kThreadsPerRow) * kVec;
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base,
+                     dw_accum[i * kVec + 0],
+                     dw_accum[i * kVec + 1],
+                     dw_accum[i * kVec + 2],
+                     dw_accum[i * kVec + 3]);
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base + 4,
+                     dw_accum[i * kVec + 4],
+                     dw_accum[i * kVec + 5],
+                     dw_accum[i * kVec + 6],
+                     dw_accum[i * kVec + 7]);
+  }
+}
+
+
+template <int ClusterN, int ThreadsPerRow, int MaxVecs>
+__global__ __launch_bounds__(ThreadsPerRow, 1)
+void rmsnorm_bwd_contig_fp32_cluster_direct_residual_kernel(
+    float const* __restrict__ x,
+    float const* __restrict__ weight,
+    float const* __restrict__ dout,
+    float const* __restrict__ rstd_in,
+    float* __restrict__ dx,
+    float const* __restrict__ dresidual_out,
+    float* __restrict__ dw_partial,
+    int64_t M,
+    int64_t N) {
+  constexpr int kVec = Vec128<float>::kElements;
+  constexpr int64_t kSegmentCols =
+      int64_t(ThreadsPerRow) * MaxVecs * kVec;
+  constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  constexpr int kClusterSumValues = kWarpsPerRow * ClusterN;
+  constexpr float kInvN = 1.0f / static_cast<float>(kStaticN);
+  static_assert(ClusterN == 8);
+  static_assert(ThreadsPerRow == 256);
+  static_assert(MaxVecs == 8);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(
+      cluster_sums + 2 * kClusterSumValues);
+  uint64_t* full_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(full_mbar + 2);
+  uint64_t* empty_mbar = align_t_ptr<uint64_t>(smem_ptr);
+
+  int const lane = threadIdx.x;
+  int const lane_in_warp = lane & 31;
+  int const warp = lane >> 5;
+  int const rank = int(blockIdx.x) & (ClusterN - 1);
+  int64_t const partial_id = int64_t(blockIdx.x) / ClusterN;
+  int64_t const partial_count = int64_t(gridDim.x) / ClusterN;
+  int64_t const segment_base = int64_t(rank) * kSegmentCols;
+  int64_t const lane_col_base = segment_base + int64_t(lane) * kVec;
+  constexpr int64_t kColStride = int64_t(ThreadsPerRow) * kVec;
+
+  if (lane == 0) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      mbarrier_init_local(full_mbar + i, 1);
+      mbarrier_init_local(empty_mbar + i, kClusterSumValues);
+    }
+  }
+  mbarrier_init_fence_cluster();
+  cluster_arrive_relaxed_inline();
+
+  Float4Raw sw[MaxVecs];
+  #pragma unroll
+  for (int i = 0; i < MaxVecs; ++i) {
+    int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+    sw[i].raw = ld_global_ca_u128(weight + col_base);
+  }
+
+  float dw_accum[MaxVecs * kVec];
+  #pragma unroll
+  for (int i = 0; i < MaxVecs * kVec; ++i) {
+    dw_accum[i] = 0.0f;
+  }
+
+  cluster_wait_inline();
+  int stage = 0;
+  uint32_t consumer_phase = 0;
+  uint32_t producer_phase = 1;
+  int64_t row = partial_id;
+  bool valid_row = row < M;
+  bool const has_any_row = valid_row;
+  while (valid_row) {
+    Float4Raw sx[MaxVecs];
+    Float4Raw sdout[MaxVecs];
+    Float4Raw sdres[MaxVecs];
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const col_base =
+          lane_col_base + int64_t(i) * kColStride;
+      sx[i].raw =
+          ld_global_cg_u128(x + row * kStaticN + col_base);
+      sdout[i].raw =
+          ld_global_cg_u128(dout + row * kStaticN + col_base);
+      sdres[i].raw =
+          ld_global_cg_u128(dresidual_out + row * kStaticN + col_base);
+    }
+
+    float const rstd = load_warp_uniform(rstd_in, row);
+    float thread_dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const x_hat = sx[i].elem[j] * rstd;
+        float const wdy = sdout[i].elem[j] * sw[i].elem[j];
+        thread_dot = fma_ptx(x_hat, wdy, thread_dot);
+      }
+    }
+
+    float const warp_dot = warp_reduce_sum_full(thread_dot);
+    mbarrier_wait_parity_local(empty_mbar + stage, producer_phase);
+    float* cluster_sums_stage =
+        cluster_sums + stage * kClusterSumValues;
+    if (lane == 0) {
+      mbarrier_arrive_expect_tx_local(
+          full_mbar + stage, kClusterSumValues * int(sizeof(float)));
+    }
+    if (lane_in_warp < ClusterN) {
+      st_async_shared_cluster_mbarrier_f32(
+          cluster_sums_stage + warp * ClusterN + rank,
+          warp_dot,
+          full_mbar + stage,
+          lane_in_warp);
+    }
+    mbarrier_wait_parity_local(full_mbar + stage, consumer_phase);
+
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < (kClusterSumValues + 31) / 32; ++i) {
+      int const idx = lane_in_warp + i * 32;
+      total += cluster_sums_stage[idx];
+    }
+    total = warp_reduce_sum_full(total);
+    float const mean = total * kInvN;
+    fence_proxy_async_shared_cta();
+    __syncwarp();
+    if (lane_in_warp < ClusterN) {
+      mbarrier_arrive_remote_relaxed(empty_mbar + stage, lane_in_warp);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int64_t const col_base =
+          lane_col_base + int64_t(i) * kColStride;
+      Float4Raw sdx;
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const x_hat = sx[i].elem[j] * rstd;
+        float const dout_val = sdout[i].elem[j];
+        float const wdy = dout_val * sw[i].elem[j];
+        sdx.elem[j] =
+            fma_ptx(-x_hat, mean, wdy) * rstd + sdres[i].elem[j];
+        dw_accum[i * kVec + j] =
+            fma_ptx(dout_val, x_hat, dw_accum[i * kVec + j]);
+      }
+      st_global_v4_f32(dx + row * kStaticN + col_base,
+                       sdx.elem[0],
+                       sdx.elem[1],
+                       sdx.elem[2],
+                       sdx.elem[3]);
+    }
+
+    if (stage == 1) {
+      consumer_phase ^= 1;
+      producer_phase ^= 1;
+    }
+    row += partial_count;
+    valid_row = row < M;
+    stage ^= 1;
+  }
+
+  if (has_any_row) {
+    int const final_stage = stage ^ 1;
+    uint32_t final_phase = producer_phase;
+    if (final_stage == 0) {
+      final_phase ^= 1;
+    }
+    mbarrier_wait_parity_local(
+        empty_mbar + final_stage, final_phase);
+  }
+  #pragma unroll
+  for (int i = 0; i < MaxVecs; ++i) {
+    int64_t const col_base =
+        lane_col_base + int64_t(i) * kColStride;
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base,
+                     dw_accum[i * kVec + 0],
+                     dw_accum[i * kVec + 1],
+                     dw_accum[i * kVec + 2],
+                     dw_accum[i * kVec + 3]);
+  }
+}
+
+
+#if 0
+__device__ __forceinline__ void issue_bwd_fp32_16384_two_row_tma_stage(
+    uint4* x_smem,
+    uint4* dout_smem,
+    CUtensorMap const* x_tma,
+    CUtensorMap const* dout_tma,
+    int row0_outer_coord,
+    uint64_t* bar) {
+  constexpr int kRowBytes = 4 * 1024;
+  constexpr int kRowVecs = kRowBytes / int(sizeof(uint4));
+  constexpr int kChunkBytes = 1024;
+  constexpr int kChunkVecs = kChunkBytes / int(sizeof(uint4));
+  constexpr int kChunksPerRow = kRowBytes / kChunkBytes;
+  constexpr int kOuterCoordsPerRow = 16384 / 256;
+  #pragma unroll
+  for (int row = 0; row < 2; ++row) {
+    #pragma unroll
+    for (int chunk = 0; chunk < kChunksPerRow; ++chunk) {
+      cp_async_bulk_tensor_2d_shared_global(
+          x_smem + row * kRowVecs + chunk * kChunkVecs,
+          x_tma,
+          0,
+          row0_outer_coord + row * kOuterCoordsPerRow + chunk,
+          bar);
+    }
+  }
+  #pragma unroll
+  for (int row = 0; row < 2; ++row) {
+    #pragma unroll
+    for (int chunk = 0; chunk < kChunksPerRow; ++chunk) {
+      cp_async_bulk_tensor_2d_shared_global(
+          dout_smem + row * kRowVecs + chunk * kChunkVecs,
+          dout_tma,
+          0,
+          row0_outer_coord + row * kOuterCoordsPerRow + chunk,
+          bar);
+    }
+  }
+}
+
+template <int MinBlocksPerSm>
+__global__ __launch_bounds__(128, MinBlocksPerSm)
+void rmsnorm_bwd_contig_fp32_16384_two_row_tma_residual_kernel(
+    float const* __restrict__ x,
+    float const* __restrict__ weight,
+    float const* __restrict__ dout,
+    float const* __restrict__ rstd_in,
+    float* __restrict__ dx,
+    float const* __restrict__ dresidual_out,
+    float* __restrict__ dw_partial,
+    int64_t M,
+    int64_t N,
+    __grid_constant__ CUtensorMap const x_tma,
+    __grid_constant__ CUtensorMap const dout_tma) {
+  constexpr int kClusterN = 16;
+  constexpr int kNumThreads = 128;
+  constexpr int kThreadsPerRow = 64;
+  constexpr int kRowsPerBlock = kNumThreads / kThreadsPerRow;
+  constexpr int kVec = Vec128<float>::kElements;
+  constexpr int kMaxVecs = 4;
+  constexpr int kTileVecs = kThreadsPerRow * kMaxVecs;
+  constexpr int kStageVecs = kRowsPerBlock * kTileVecs;
+  constexpr int64_t kSegmentCols = int64_t(kTileVecs) * kVec;
+  constexpr int64_t kStaticN = int64_t(kClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = kThreadsPerRow / 32;
+  constexpr int kClusterSumValues =
+      kRowsPerBlock * kWarpsPerRow * kClusterN;
+  constexpr int64_t kColStride = int64_t(kThreadsPerRow) * kVec;
+  constexpr float kInvN = 1.0f / static_cast<float>(kStaticN);
+  static_assert(kStaticN == 16384);
+  static_assert(kRowsPerBlock == 2);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  uint4* x_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(x_smem + 2 * kStageVecs);
+  uint4* dout_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(dout_smem + 2 * kStageVecs);
+  float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(
+      cluster_sums + 2 * kClusterSumValues);
+  uint64_t* full_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(full_mbar + 2);
+  uint64_t* empty_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(empty_mbar + 2);
+  uint64_t* bulk_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(bulk_mbar + 2);
+  uint64_t* bulk_empty_mbar = align_t_ptr<uint64_t>(smem_ptr);
+
+  int const tid = threadIdx.x;
+  int const lane_in_warp = tid & 31;
+  int const warp = tid >> 5;
+  int const row_group = tid / kThreadsPerRow;
+  int const lane_in_row = tid & (kThreadsPerRow - 1);
+  int const warp_in_row = warp & (kWarpsPerRow - 1);
+  int const rank = int(blockIdx.x) & (kClusterN - 1);
+  int64_t const partial_id = int64_t(blockIdx.x) / kClusterN;
+  int64_t const partial_count = int64_t(gridDim.x) / kClusterN;
+  int64_t const segment_base = int64_t(rank) * kSegmentCols;
+  int64_t const lane_col_base =
+      segment_base + int64_t(lane_in_row) * kVec;
+
+  if (tid == 0) {
+    #pragma unroll
+    for (int stage = 0; stage < 2; ++stage) {
+      mbarrier_init_local(full_mbar + stage, 1);
+      mbarrier_init_local(empty_mbar + stage, kClusterSumValues);
+      mbarrier_init_local(bulk_mbar + stage, 1);
+      mbarrier_init_local(bulk_empty_mbar + stage, kNumThreads);
+    }
+  }
+  mbarrier_init_fence_cluster();
+  cluster_arrive_relaxed_inline();
+
+  int64_t row_base = 2 * partial_id;
+  bool valid_tile = row_base + 1 < M;
+  bool const has_any_tile = valid_tile;
+  if (valid_tile && warp == 0) {
+    if (lane_in_warp == 0) {
+      mbarrier_arrive_expect_tx_local(bulk_mbar, 16 * 1024);
+    }
+    __syncwarp();
+    int const outer_coord =
+        int(row_base * (kStaticN / 256) + segment_base / 256);
+    issue_bwd_fp32_16384_two_row_tma_stage(
+        x_smem,
+        dout_smem,
+        &x_tma,
+        &dout_tma,
+        outer_coord,
+        bulk_mbar);
+  }
+
+  Float4Raw sw[kMaxVecs];
+  #pragma unroll
+  for (int i = 0; i < kMaxVecs; ++i) {
+    int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+    sw[i].raw = ld_global_ca_u128(weight + col_base);
+  }
+
+  float dw_accum[kMaxVecs * kVec];
+  #pragma unroll
+  for (int i = 0; i < kMaxVecs * kVec; ++i) {
+    dw_accum[i] = 0.0f;
+  }
+
+  cluster_wait_inline();
+  int stage = 0;
+  int reduce_stage = 0;
+  uint32_t bulk_phase0 = 0;
+  uint32_t bulk_phase1 = 0;
+  uint32_t bulk_empty_phase0 = 0;
+  uint32_t bulk_empty_phase1 = 0;
+  uint32_t consumer_phase = 0;
+  uint32_t producer_phase = 1;
+  int iteration = 0;
+  while (valid_tile) {
+    int64_t const next_row_base = row_base + 2 * partial_count;
+    bool const has_next = next_row_base + 1 < M;
+    int const next_stage = stage ^ 1;
+    if (has_next && warp == 0) {
+      if (lane_in_warp == 0) {
+        if (iteration > 0) {
+          uint32_t const empty_phase =
+              next_stage == 0 ? bulk_empty_phase0 : bulk_empty_phase1;
+          mbarrier_wait_parity_local(
+              bulk_empty_mbar + next_stage, empty_phase);
+          if (next_stage == 0) {
+            bulk_empty_phase0 ^= 1;
+          } else {
+            bulk_empty_phase1 ^= 1;
+          }
+        }
+        mbarrier_arrive_expect_tx_local(
+            bulk_mbar + next_stage, 16 * 1024);
+      }
+      __syncwarp();
+      int const outer_coord =
+          int(next_row_base * (kStaticN / 256) + segment_base / 256);
+      issue_bwd_fp32_16384_two_row_tma_stage(
+          x_smem + next_stage * kStageVecs,
+          dout_smem + next_stage * kStageVecs,
+          &x_tma,
+          &dout_tma,
+          outer_coord,
+          bulk_mbar + next_stage);
+    }
+
+    int64_t const row = row_base + row_group;
+    Float4Raw retained_dres[kMaxVecs];
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+      retained_dres[i].raw =
+          ld_global_u128(dresidual_out + row * kStaticN + col_base);
+    }
+
+    uint32_t const bulk_phase = stage == 0 ? bulk_phase0 : bulk_phase1;
+    if (lane_in_warp == 0) {
+      mbarrier_wait_parity_local(bulk_mbar + stage, bulk_phase);
+    }
+    __syncwarp();
+    if (stage == 0) {
+      bulk_phase0 ^= 1;
+    } else {
+      bulk_phase1 ^= 1;
+    }
+
+    float const rstd = load_warp_uniform(rstd_in, row);
+    float thread_dot0 = 0.0f;
+    float thread_dot1 = 0.0f;
+    float thread_dot2 = 0.0f;
+    float thread_dot3 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane_in_row + i * kThreadsPerRow;
+      int const smem_vec =
+          stage * kStageVecs + row_group * kTileVecs + vec;
+      Float4Raw sx;
+      Float4Raw sdout;
+      sx.raw = ld_shared_u128(x_smem + smem_vec);
+      sdout.raw = ld_shared_u128(dout_smem + smem_vec);
+      float const x_hat0 = sx.elem[0] * rstd;
+      float const x_hat1 = sx.elem[1] * rstd;
+      float const x_hat2 = sx.elem[2] * rstd;
+      float const x_hat3 = sx.elem[3] * rstd;
+      thread_dot0 = fma_ptx(
+          x_hat0, sdout.elem[0] * sw[i].elem[0], thread_dot0);
+      thread_dot1 = fma_ptx(
+          x_hat1, sdout.elem[1] * sw[i].elem[1], thread_dot1);
+      thread_dot2 = fma_ptx(
+          x_hat2, sdout.elem[2] * sw[i].elem[2], thread_dot2);
+      thread_dot3 = fma_ptx(
+          x_hat3, sdout.elem[3] * sw[i].elem[3], thread_dot3);
+    }
+
+    float const thread_dot =
+        (thread_dot0 + thread_dot1) + (thread_dot2 + thread_dot3);
+    float const warp_dot = warp_reduce_sum_full(thread_dot);
+    mbarrier_wait_parity_local(
+        empty_mbar + reduce_stage, producer_phase);
+    float* cluster_sums_stage =
+        cluster_sums + reduce_stage * kClusterSumValues;
+    if (tid == 0) {
+      mbarrier_arrive_expect_tx_local(
+          full_mbar + reduce_stage,
+          kClusterSumValues * int(sizeof(float)));
+    }
+    if (lane_in_warp < kClusterN) {
+      int const sum_index =
+          (row_group * kWarpsPerRow + warp_in_row) * kClusterN + rank;
+      st_async_shared_cluster_mbarrier_f32(
+          cluster_sums_stage + sum_index,
+          warp_dot,
+          full_mbar + reduce_stage,
+          lane_in_warp);
+    }
+    mbarrier_wait_parity_local(
+        full_mbar + reduce_stage, consumer_phase);
+
+    int const row_sum_base = row_group * kWarpsPerRow * kClusterN;
+    float total = cluster_sums_stage[row_sum_base + lane_in_warp];
+    total = warp_reduce_sum_full(total);
+    float const mean = total * kInvN;
+    fence_proxy_async_shared_cta();
+    __syncwarp();
+    if (lane_in_warp < kClusterN) {
+      mbarrier_arrive_remote_relaxed(
+          empty_mbar + reduce_stage, lane_in_warp);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane_in_row + i * kThreadsPerRow;
+      int const smem_vec =
+          stage * kStageVecs + row_group * kTileVecs + vec;
+      int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+      Float4Raw sx;
+      Float4Raw sdout;
+      Float4Raw sdx;
+      sx.raw = ld_shared_u128(x_smem + smem_vec);
+      sdout.raw = ld_shared_u128(dout_smem + smem_vec);
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const x_hat = sx.elem[j] * rstd;
+        float const dout_val = sdout.elem[j];
+        float const wdy = dout_val * sw[i].elem[j];
+        sdx.elem[j] =
+            fma_ptx(-x_hat, mean, wdy) * rstd +
+            retained_dres[i].elem[j];
+        dw_accum[i * kVec + j] =
+            fma_ptx(dout_val, x_hat, dw_accum[i * kVec + j]);
+      }
+      st_global_v4_f32(
+          dx + row * kStaticN + col_base,
+          sdx.elem[0],
+          sdx.elem[1],
+          sdx.elem[2],
+          sdx.elem[3]);
+    }
+
+    mbarrier_arrive_local(bulk_empty_mbar + stage);
+    if (reduce_stage == 1) {
+      consumer_phase ^= 1;
+      producer_phase ^= 1;
+    }
+    reduce_stage ^= 1;
+    row_base = next_row_base;
+    valid_tile = has_next;
+    stage = next_stage;
+    ++iteration;
+  }
+
+  if (has_any_tile) {
+    int const final_stage = reduce_stage ^ 1;
+    uint32_t final_phase = producer_phase;
+    if (final_stage == 0) {
+      final_phase ^= 1;
+    }
+    mbarrier_wait_parity_local(
+        empty_mbar + final_stage, final_phase);
+  }
+
+  __syncthreads();
+  if (row_group == 1) {
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane_in_row + i * kThreadsPerRow;
+      Float4Raw other;
+      other.elem[0] = dw_accum[i * kVec + 0];
+      other.elem[1] = dw_accum[i * kVec + 1];
+      other.elem[2] = dw_accum[i * kVec + 2];
+      other.elem[3] = dw_accum[i * kVec + 3];
+      x_smem[vec] = other.raw;
+    }
+  }
+  __syncthreads();
+  if (row_group == 0) {
+    #pragma unroll
+    for (int i = 0; i < kMaxVecs; ++i) {
+      int const vec = lane_in_row + i * kThreadsPerRow;
+      int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+      Float4Raw other;
+      other.raw = ld_shared_u128(x_smem + vec);
+      st_global_v4_f32(
+          dw_partial + partial_id * kStaticN + col_base,
+          dw_accum[i * kVec + 0] + other.elem[0],
+          dw_accum[i * kVec + 1] + other.elem[1],
+          dw_accum[i * kVec + 2] + other.elem[2],
+          dw_accum[i * kVec + 3] + other.elem[3]);
+    }
+  }
+}
+#endif
+
+
+template <int ClusterN,
+          int ThreadsPerRow,
+          int MaxVecs,
+          bool ReloadX,
+          bool HasDresidualOut,
+          bool RetainBoth = false,
+          bool UseTma = false,
+          bool StageDresidual = UseTma && HasDresidualOut,
+          bool ReloadBoth = false>
+__global__ __launch_bounds__(ThreadsPerRow, 1)
+void rmsnorm_bwd_contig_fp32_cluster_staged_kernel(
+    float const* __restrict__ x,
+    float const* __restrict__ weight,
+    float const* __restrict__ dout,
+    float const* __restrict__ rstd_in,
+    float* __restrict__ dx,
+    float const* __restrict__ dresidual_out,
+    float* __restrict__ dw_partial,
+    int64_t M,
+    int64_t N,
+    __grid_constant__ CUtensorMap const x_tma,
+    __grid_constant__ CUtensorMap const dout_tma,
+    __grid_constant__ CUtensorMap const dresidual_tma) {
+  constexpr int kVec = Vec128<float>::kElements;
+  constexpr int kTileVecs = ThreadsPerRow * MaxVecs;
+  constexpr int kTileBytes = kTileVecs * int(sizeof(uint4));
+  constexpr int64_t kSegmentCols = int64_t(kTileVecs) * kVec;
+  constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  constexpr int kClusterSumValues = kWarpsPerRow * ClusterN;
+  static_assert(ClusterN == 2 || ClusterN == 8 || ClusterN == 16);
+  static_assert(!StageDresidual || (UseTma && HasDresidualOut));
+  static_assert(!ReloadBoth || !RetainBoth);
+  static_assert(kTileBytes == 4 * 1024 || kTileBytes == 8 * 1024 ||
+                kTileBytes == 16 * 1024 || kTileBytes == 32 * 1024);
+
+  extern __shared__ unsigned char smem_raw[];
+  unsigned char* smem_ptr = smem_raw;
+  uint4* x_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(x_smem + 2 * kTileVecs);
+  uint4* dout_smem = align_t_ptr<uint4>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(dout_smem + 2 * kTileVecs);
+  uint4* dresidual_smem = nullptr;
+  if constexpr (StageDresidual) {
+    dresidual_smem = align_t_ptr<uint4>(smem_ptr);
+    smem_ptr =
+        reinterpret_cast<unsigned char*>(dresidual_smem + 2 * kTileVecs);
+  }
+  float* cluster_sums = align_t_ptr<float>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(cluster_sums + 2 * kClusterSumValues);
+  uint64_t* full_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(full_mbar + 2);
+  uint64_t* empty_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(empty_mbar + 2);
+  uint64_t* bulk_mbar = align_t_ptr<uint64_t>(smem_ptr);
+  smem_ptr = reinterpret_cast<unsigned char*>(bulk_mbar + 2);
+  uint64_t* bulk_empty_mbar = align_t_ptr<uint64_t>(smem_ptr);
+
+  int const lane = threadIdx.x;
+  int const lane_in_warp = lane & 31;
+  int const warp = lane >> 5;
+  int const rank = int(blockIdx.x) & (ClusterN - 1);
+  int64_t const partial_id = int64_t(blockIdx.x) / ClusterN;
+  int64_t const partial_count = int64_t(gridDim.x) / ClusterN;
+  int64_t const segment_base = int64_t(rank) * kSegmentCols;
+  int64_t const lane_col_base = segment_base + int64_t(lane) * kVec;
+  constexpr int64_t kColStride = int64_t(ThreadsPerRow) * kVec;
+  constexpr float kInvN = 1.0f / static_cast<float>(kStaticN);
+  constexpr int64_t kTmaInnerElements = 256;
+  static_assert(!UseTma || kSegmentCols % 1024 == 0);
+
+  if (lane == 0) {
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      mbarrier_init_local(full_mbar + i, 1);
+      mbarrier_init_local(empty_mbar + i, kClusterSumValues);
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      mbarrier_init_local(bulk_mbar + i, 1);
+      if constexpr (UseTma) {
+        mbarrier_init_local(bulk_empty_mbar + i, ThreadsPerRow);
+      }
+    }
+  }
+  mbarrier_init_fence_cluster();
+  cluster_arrive_relaxed_inline();
+
+  int64_t row = partial_id;
+  bool valid_row = row < M;
+  bool const has_any_row = valid_row;
+  if constexpr (UseTma) {
+    if (valid_row && lane == 0) {
+      int const tma_outer_coord =
+          int(row * (kStaticN / kTmaInnerElements) +
+              segment_base / kTmaInnerElements);
+      issue_bwd_bulk_stage<kTileBytes, true, StageDresidual>(
+          x_smem,
+          dout_smem,
+          dresidual_smem,
+          x + row * kStaticN + segment_base,
+          dout + row * kStaticN + segment_base,
+          &x_tma,
+          &dout_tma,
+          &dresidual_tma,
+          tma_outer_coord,
+          bulk_mbar);
+    }
+  } else {
+    if (valid_row && lane == 0) {
+      int const tma_outer_coord =
+          int(row * (kStaticN / kTmaInnerElements) +
+              segment_base / kTmaInnerElements);
+      issue_bwd_bulk_stage<kTileBytes, UseTma>(
+          x_smem,
+          dout_smem,
+          nullptr,
+          x + row * kStaticN + segment_base,
+          dout + row * kStaticN + segment_base,
+          &x_tma,
+          &dout_tma,
+          &dresidual_tma,
+          tma_outer_coord,
+          bulk_mbar + 0);
+    }
+  }
+
+  Float4Raw sw[MaxVecs];
+  #pragma unroll
+  for (int i = 0; i < MaxVecs; ++i) {
+    int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+    sw[i].raw = ld_global_ca_u128(weight + col_base);
+  }
+
+  float dw_accum[MaxVecs * kVec];
+  #pragma unroll
+  for (int i = 0; i < MaxVecs * kVec; ++i) {
+    dw_accum[i] = 0.0f;
+  }
+
+  cluster_wait_inline();
+  int stage = 0;
+  int reduce_stage = 0;
+  uint32_t bulk_phase0 = 0;
+  uint32_t bulk_phase1 = 0;
+  uint32_t bulk_empty_phase0 = 0;
+  uint32_t bulk_empty_phase1 = 0;
+  uint32_t consumer_phase = 0;
+  uint32_t producer_phase = 1;
+  int iteration = 0;
+  while (valid_row) {
+    int64_t const next_row = row + partial_count;
+    bool const has_next = next_row < M;
+    int const next_stage = stage ^ 1;
+    if constexpr (UseTma) {
+      if (has_next && lane == 0) {
+        if (iteration > 0) {
+          uint32_t const empty_phase = next_stage == 0
+                                           ? bulk_empty_phase0
+                                           : bulk_empty_phase1;
+          mbarrier_wait_parity_local(
+              bulk_empty_mbar + next_stage, empty_phase);
+          if (next_stage == 0) {
+            bulk_empty_phase0 ^= 1;
+          } else {
+            bulk_empty_phase1 ^= 1;
+          }
+        }
+        int const tma_outer_coord =
+            int(next_row * (kStaticN / kTmaInnerElements) +
+                segment_base / kTmaInnerElements);
+        uint4* next_dresidual_smem = nullptr;
+        if constexpr (StageDresidual) {
+          next_dresidual_smem =
+              dresidual_smem + next_stage * kTileVecs;
+        }
+        issue_bwd_bulk_stage<kTileBytes, true, StageDresidual>(
+            x_smem + next_stage * kTileVecs,
+            dout_smem + next_stage * kTileVecs,
+            next_dresidual_smem,
+            x + next_row * kStaticN + segment_base,
+            dout + next_row * kStaticN + segment_base,
+            &x_tma,
+            &dout_tma,
+            &dresidual_tma,
+            tma_outer_coord,
+            bulk_mbar + next_stage);
+      }
+    } else {
+      if (has_next && lane == 0) {
+        int const tma_outer_coord =
+            int(next_row * (kStaticN / kTmaInnerElements) +
+                segment_base / kTmaInnerElements);
+        issue_bwd_bulk_stage<kTileBytes, UseTma>(
+            x_smem + next_stage * kTileVecs,
+            dout_smem + next_stage * kTileVecs,
+            nullptr,
+            x + next_row * kStaticN + segment_base,
+            dout + next_row * kStaticN + segment_base,
+            &x_tma,
+            &dout_tma,
+            &dresidual_tma,
+            tma_outer_coord,
+            bulk_mbar + next_stage);
+      }
+    }
+
+    Float4Raw retained_dres[
+        HasDresidualOut && !StageDresidual ? MaxVecs : 1];
+    if constexpr (HasDresidualOut && !StageDresidual) {
+      #pragma unroll
+      for (int i = 0; i < MaxVecs; ++i) {
+        int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+        retained_dres[i].raw =
+            ld_global_u128(dresidual_out + row * kStaticN + col_base);
+      }
+    }
+
+    uint32_t const bulk_phase = stage == 0 ? bulk_phase0 : bulk_phase1;
+    if (lane_in_warp == 0) {
+      mbarrier_wait_parity_local(bulk_mbar + stage, bulk_phase);
+    }
+    __syncwarp();
+    if (stage == 0) {
+      bulk_phase0 ^= 1;
+    } else {
+      bulk_phase1 ^= 1;
+    }
+
+    float const rstd = load_warp_uniform(rstd_in, row);
+    Float4Raw retained[ReloadBoth ? 1 : MaxVecs];
+    Float4Raw retained_x[RetainBoth ? MaxVecs : 1];
+    float thread_dot0 = 0.0f;
+    float thread_dot1 = 0.0f;
+    float thread_dot2 = 0.0f;
+    float thread_dot3 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int const vec = lane + i * ThreadsPerRow;
+      Float4Raw sx;
+      Float4Raw sdout;
+      sx.raw = ld_shared_u128(x_smem + stage * kTileVecs + vec);
+      sdout.raw = ld_shared_u128(dout_smem + stage * kTileVecs + vec);
+      if constexpr (!ReloadBoth) {
+        if constexpr (ReloadX) {
+          retained[i] = sdout;
+          if constexpr (RetainBoth) {
+            retained_x[i] = sx;
+          }
+        } else {
+          retained[i].raw = sx.raw;
+        }
+      }
+      float const x_hat0 = sx.elem[0] * rstd;
+      float const x_hat1 = sx.elem[1] * rstd;
+      float const x_hat2 = sx.elem[2] * rstd;
+      float const x_hat3 = sx.elem[3] * rstd;
+      thread_dot0 =
+          fma_ptx(x_hat0, sdout.elem[0] * sw[i].elem[0], thread_dot0);
+      thread_dot1 =
+          fma_ptx(x_hat1, sdout.elem[1] * sw[i].elem[1], thread_dot1);
+      thread_dot2 =
+          fma_ptx(x_hat2, sdout.elem[2] * sw[i].elem[2], thread_dot2);
+      thread_dot3 =
+          fma_ptx(x_hat3, sdout.elem[3] * sw[i].elem[3], thread_dot3);
+    }
+
+    float const thread_dot =
+        (thread_dot0 + thread_dot1) + (thread_dot2 + thread_dot3);
+    float const warp_dot = warp_reduce_sum_full(thread_dot);
+    mbarrier_wait_parity_local(
+        empty_mbar + reduce_stage, producer_phase);
+    float* cluster_sums_stage =
+        cluster_sums + reduce_stage * kClusterSumValues;
+    if (lane == 0) {
+      mbarrier_arrive_expect_tx_local(
+          full_mbar + reduce_stage,
+          kClusterSumValues * int(sizeof(float)));
+    }
+    if (lane_in_warp < ClusterN) {
+      st_async_shared_cluster_mbarrier_f32(
+          cluster_sums_stage + warp * ClusterN + rank,
+          warp_dot,
+          full_mbar + reduce_stage,
+          lane_in_warp);
+    }
+    mbarrier_wait_parity_local(
+        full_mbar + reduce_stage, consumer_phase);
+
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < (kClusterSumValues + 31) / 32; ++i) {
+      int const idx = lane_in_warp + i * 32;
+      if (idx < kClusterSumValues) {
+        total += cluster_sums_stage[idx];
+      }
+    }
+    total = warp_reduce_sum_full(total);
+    float const mean = total * kInvN;
+    fence_proxy_async_shared_cta();
+    __syncwarp();
+    if (lane_in_warp < ClusterN) {
+      mbarrier_arrive_remote_relaxed(
+          empty_mbar + reduce_stage, lane_in_warp);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < MaxVecs; ++i) {
+      int const vec = lane + i * ThreadsPerRow;
+      int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+      Float4Raw sx;
+      Float4Raw sdout;
+      Float4Raw sdresidual;
+      Float4Raw sdx;
+      if constexpr (ReloadBoth) {
+        sx.raw = ld_shared_u128(x_smem + stage * kTileVecs + vec);
+        sdout.raw = ld_shared_u128(dout_smem + stage * kTileVecs + vec);
+      } else if constexpr (ReloadX) {
+        if constexpr (RetainBoth) {
+          sx = retained_x[i];
+        } else {
+          sx.raw = ld_shared_u128(x_smem + stage * kTileVecs + vec);
+        }
+        sdout = retained[i];
+      } else {
+        sx = retained[i];
+        sdout.raw = ld_shared_u128(dout_smem + stage * kTileVecs + vec);
+      }
+      if constexpr (StageDresidual) {
+        sdresidual.raw =
+            ld_shared_u128(dresidual_smem + stage * kTileVecs + vec);
+      }
+      #pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        float const x_hat = sx.elem[j] * rstd;
+        float const dout_val = sdout.elem[j];
+        float const wdy = dout_val * sw[i].elem[j];
+        float grad = fma_ptx(-x_hat, mean, wdy) * rstd;
+        if constexpr (HasDresidualOut) {
+          if constexpr (StageDresidual) {
+            grad += sdresidual.elem[j];
+          } else {
+            grad += retained_dres[i].elem[j];
+          }
+        }
+        sdx.elem[j] = grad;
+        dw_accum[i * kVec + j] =
+            fma_ptx(dout_val, x_hat, dw_accum[i * kVec + j]);
+      }
+      st_global_v4_f32(dx + row * kStaticN + col_base,
+                       sdx.elem[0],
+                       sdx.elem[1],
+                       sdx.elem[2],
+                       sdx.elem[3]);
+    }
+
+    if constexpr (UseTma) {
+      mbarrier_arrive_local(bulk_empty_mbar + stage);
+    } else {
+      __syncthreads();
+    }
+    if (reduce_stage == 1) {
+      consumer_phase ^= 1;
+      producer_phase ^= 1;
+    }
+    reduce_stage ^= 1;
+    row = next_row;
+    valid_row = has_next;
+    stage = next_stage;
+    ++iteration;
+  }
+
+  if (has_any_row) {
+    int const final_stage = reduce_stage ^ 1;
+    uint32_t final_phase = producer_phase;
+    if (final_stage == 0) {
+      final_phase ^= 1;
+    }
+    mbarrier_wait_parity_local(
+        empty_mbar + final_stage, final_phase);
+  }
+  #pragma unroll
+  for (int i = 0; i < MaxVecs; ++i) {
+    int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+    st_global_v4_f32(dw_partial + partial_id * kStaticN + col_base,
+                     dw_accum[i * kVec + 0],
+                     dw_accum[i * kVec + 1],
+                     dw_accum[i * kVec + 2],
+                     dw_accum[i * kVec + 3]);
+  }
+}
+
 
 template <int ClusterN,
           int ThreadsPerRow,
@@ -2746,7 +5056,12 @@ template <int ClusterN,
           bool HasDresidualOut = false,
           bool StageDresidual = false,
           bool DelayClusterReuseBarrier = false,
-          bool UseMbarrierReduce = false>
+          bool UseMbarrierReduce = false,
+          bool BulkStageDresidual = false,
+          bool AllWarpsReduce = false,
+          bool DelayDresidualLoad = false,
+          int DresidualLoadPolicy = 0,
+          bool StreamingDxStore = false>
 __global__ __launch_bounds__(ThreadsPerRow, MinBlocksPerSm)
 void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
     float const* __restrict__ x,
@@ -2763,6 +5078,12 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
   constexpr int64_t kStaticN = int64_t(ClusterN) * kSegmentCols;
   static_assert(!StageDresidual || HasDresidualOut);
   static_assert(!UseMbarrierReduce || DelayClusterReuseBarrier);
+  static_assert(!BulkStageDresidual ||
+                (StageDresidual && UseMbarrierReduce));
+  static_assert(DresidualLoadPolicy >= 0 && DresidualLoadPolicy <= 2);
+  constexpr bool kUseRegularDresidualLoads =
+      DresidualLoadPolicy == 1 ||
+      (DresidualLoadPolicy == 0 && UseRegularLoads);
   int64_t const row_stride = StaticN ? kStaticN : N;
   float const inv_n = StaticN ? (1.0f / static_cast<float>(kStaticN))
                               : (1.0f / static_cast<float>(N));
@@ -2785,13 +5106,21 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
     dres_smem = align_t_ptr<uint4>(smem_ptr);
     smem_ptr = reinterpret_cast<unsigned char*>(dres_smem + 2 * ThreadsPerRow * MaxVecs);
   }
-
+  uint64_t* dres_bulk_mbar = nullptr;
+  if constexpr (BulkStageDresidual) {
+    dres_bulk_mbar = align_t_ptr<uint64_t>(smem_ptr);
+    smem_ptr = reinterpret_cast<unsigned char*>(dres_bulk_mbar + 2);
+  }
   cg::cluster_group cluster = cg::this_cluster();
   int const rank = int(cluster.block_rank());
   int const lane = threadIdx.x;
   if constexpr (UseMbarrierReduce) {
     if (lane == 0) {
       mbarrier_init_local(cluster_mbar, 1);
+      if constexpr (BulkStageDresidual) {
+        mbarrier_init_local(dres_bulk_mbar, 1);
+        mbarrier_init_local(dres_bulk_mbar + 1, 1);
+      }
     }
     mbarrier_init_fence_cluster();
     if constexpr (InlineClusterBarrier) {
@@ -2809,14 +5138,31 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
 
   auto issue_dres_row = [&](int64_t load_row, int load_stage) {
     if constexpr (HasDresidualOut && StageDresidual) {
-      #pragma unroll
-      for (int i = 0; i < MaxVecs; ++i) {
-        int const vec = lane + i * ThreadsPerRow;
-        int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
-        cp_async_ca_shared_global_16(dres_smem + load_stage * kTileVecs + vec,
-                                     dresidual_out + load_row * row_stride + col_base);
+      if constexpr (BulkStageDresidual) {
+        constexpr uint32_t kTileBytes =
+            uint32_t(kTileVecs * int(sizeof(uint4)));
+        static_assert(kTileBytes <= 16 * 1024);
+        if (lane == 0) {
+          mbarrier_arrive_expect_tx_local(
+              dres_bulk_mbar + load_stage, int(kTileBytes));
+          cp_async_bulk_shared_global(
+              dres_smem + load_stage * kTileVecs,
+              dresidual_out + load_row * row_stride + segment_base,
+              kTileBytes,
+              dres_bulk_mbar + load_stage);
+        }
+      } else {
+        #pragma unroll
+        for (int i = 0; i < MaxVecs; ++i) {
+          int const vec = lane + i * ThreadsPerRow;
+          int64_t const col_base =
+              lane_col_base + int64_t(i) * kColStride;
+          cp_async_ca_shared_global_16(
+              dres_smem + load_stage * kTileVecs + vec,
+              dresidual_out + load_row * row_stride + col_base);
+        }
+        cp_async_commit_group();
       }
-      cp_async_commit_group();
     }
   };
 
@@ -2851,8 +5197,9 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
         raw_x_cache[i] = ld_global_cg_u128(x + row * row_stride + col_base);
         raw_dout_cache[i] = ld_global_cg_u128(dout + row * row_stride + col_base);
       }
-      if constexpr (HasDresidualOut && !StageDresidual) {
-        if constexpr (UseRegularLoads) {
+      if constexpr (HasDresidualOut && !StageDresidual &&
+                    !DelayDresidualLoad) {
+        if constexpr (kUseRegularDresidualLoads) {
           raw_dres_cache[i] = ld_global_u128(dresidual_out + row * row_stride + col_base);
         } else {
           raw_dres_cache[i] = ld_global_cg_u128(dresidual_out + row * row_stride + col_base);
@@ -2864,26 +5211,51 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
 
   int reduce_stage = 0;
   int dres_stage = 0;
+  uint32_t dres_bulk_phase0 = 0;
+  uint32_t dres_bulk_phase1 = 0;
   while (valid_row) {
-    float thread_dot = 0.0f;
+    float thread_dot0 = 0.0f;
+    float thread_dot1 = 0.0f;
+    float thread_dot2 = 0.0f;
+    float thread_dot3 = 0.0f;
     #pragma unroll
     for (int i = 0; i < MaxVecs; ++i) {
       typename Vec128<float>::Storage sx;
       typename Vec128<float>::Storage sdout;
       sx.raw = raw_x_cache[i];
       sdout.raw = raw_dout_cache[i];
-      #pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        float const x_hat = sx.elem[j] * rstd;
-        float const dout_val = sdout.elem[j];
-        thread_dot = fma_ptx(x_hat, dout_val * sw[i].elem[j], thread_dot);
-        dw_accum[i * kVec + j] = fma_ptx(dout_val, x_hat, dw_accum[i * kVec + j]);
-      }
+      float const x_hat0 = sx.elem[0] * rstd;
+      float const x_hat1 = sx.elem[1] * rstd;
+      float const x_hat2 = sx.elem[2] * rstd;
+      float const x_hat3 = sx.elem[3] * rstd;
+      float const dout0 = sdout.elem[0];
+      float const dout1 = sdout.elem[1];
+      float const dout2 = sdout.elem[2];
+      float const dout3 = sdout.elem[3];
+      thread_dot0 =
+          fma_ptx(x_hat0, dout0 * sw[i].elem[0], thread_dot0);
+      thread_dot1 =
+          fma_ptx(x_hat1, dout1 * sw[i].elem[1], thread_dot1);
+      thread_dot2 =
+          fma_ptx(x_hat2, dout2 * sw[i].elem[2], thread_dot2);
+      thread_dot3 =
+          fma_ptx(x_hat3, dout3 * sw[i].elem[3], thread_dot3);
+      dw_accum[i * kVec + 0] =
+          fma_ptx(dout0, x_hat0, dw_accum[i * kVec + 0]);
+      dw_accum[i * kVec + 1] =
+          fma_ptx(dout1, x_hat1, dw_accum[i * kVec + 1]);
+      dw_accum[i * kVec + 2] =
+          fma_ptx(dout2, x_hat2, dw_accum[i * kVec + 2]);
+      dw_accum[i * kVec + 3] =
+          fma_ptx(dout3, x_hat3, dw_accum[i * kVec + 3]);
     }
+    float const thread_dot =
+        (thread_dot0 + thread_dot1) + (thread_dot2 + thread_dot3);
 
     uint4 next_x[MaxVecs];
     uint4 next_dout[MaxVecs];
-    uint4 next_dres[HasDresidualOut ? MaxVecs : 1];
+    uint4 next_dres[
+        HasDresidualOut && !DelayDresidualLoad ? MaxVecs : 1];
     int64_t const next_row = row + partial_count;
     bool const has_next = next_row < M;
     int const next_dres_stage = dres_stage ^ 1;
@@ -2892,27 +5264,52 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
       next_rstd = rstd_in[next_row];
       #pragma unroll
       for (int i = 0; i < MaxVecs; ++i) {
-        int64_t const col_base = lane_col_base + int64_t(i) * kColStride;
+        int64_t const col_base =
+            lane_col_base + int64_t(i) * kColStride;
         if constexpr (UseRegularLoads) {
-          next_x[i] = ld_global_u128(x + next_row * row_stride + col_base);
-          next_dout[i] = ld_global_u128(dout + next_row * row_stride + col_base);
+          next_x[i] =
+              ld_global_u128(x + next_row * row_stride + col_base);
+          next_dout[i] =
+              ld_global_u128(dout + next_row * row_stride + col_base);
         } else {
-          next_x[i] = ld_global_cg_u128(x + next_row * row_stride + col_base);
-          next_dout[i] = ld_global_cg_u128(dout + next_row * row_stride + col_base);
+          next_x[i] =
+              ld_global_cg_u128(x + next_row * row_stride + col_base);
+          next_dout[i] =
+              ld_global_cg_u128(dout + next_row * row_stride + col_base);
         }
-        if constexpr (HasDresidualOut && !StageDresidual) {
-          if constexpr (UseRegularLoads) {
-            next_dres[i] = ld_global_u128(dresidual_out + next_row * row_stride + col_base);
+        if constexpr (HasDresidualOut && !StageDresidual &&
+                      !DelayDresidualLoad) {
+          if constexpr (kUseRegularDresidualLoads) {
+            next_dres[i] = ld_global_u128(
+                dresidual_out + next_row * row_stride + col_base);
           } else {
-            next_dres[i] = ld_global_cg_u128(dresidual_out + next_row * row_stride + col_base);
+            next_dres[i] = ld_global_cg_u128(
+                dresidual_out + next_row * row_stride + col_base);
           }
         }
       }
       issue_dres_row(next_row, next_dres_stage);
     }
 
+    if constexpr (HasDresidualOut && !StageDresidual &&
+                  DelayDresidualLoad) {
+      #pragma unroll
+      for (int i = 0; i < MaxVecs; ++i) {
+        int64_t const col_base =
+            lane_col_base + int64_t(i) * kColStride;
+        if constexpr (kUseRegularDresidualLoads) {
+          raw_dres_cache[i] = ld_global_u128(
+              dresidual_out + row * row_stride + col_base);
+        } else {
+          raw_dres_cache[i] = ld_global_cg_u128(
+              dresidual_out + row * row_stride + col_base);
+        }
+      }
+    }
+
     float* cluster_sums_stage =
         cluster_sums + (DoubleBufferedSums ? reduce_stage * 16 : 0);
+    float row_sum = 0.0f;
     if constexpr (UseMbarrierReduce) {
       constexpr int kWarpsPerRow = ThreadsPerRow / 32;
       int const warp = lane >> 5;
@@ -2931,7 +5328,7 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
       }
       mbarrier_wait_parity_local(cluster_mbar, reduce_stage);
       reduce_stage ^= 1;
-      if (warp == 0) {
+      if constexpr (AllWarpsReduce) {
         float total = 0.0f;
         #pragma unroll
         for (int i = 0; i < (kWarpsPerRow * ClusterN + 31) / 32; ++i) {
@@ -2940,12 +5337,24 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
             total += cluster_sums_stage[idx];
           }
         }
-        total = warp_reduce_sum_full(total);
-        if (lane_in_warp == 0) {
-          workspace[0] = total;
+        row_sum = warp_reduce_sum_full(total);
+      } else {
+        if (warp == 0) {
+          float total = 0.0f;
+          #pragma unroll
+          for (int i = 0; i < (kWarpsPerRow * ClusterN + 31) / 32; ++i) {
+            int const idx = lane_in_warp + i * 32;
+            if (idx < kWarpsPerRow * ClusterN) {
+              total += cluster_sums_stage[idx];
+            }
+          }
+          total = warp_reduce_sum_full(total);
+          if (lane_in_warp == 0) {
+            workspace[0] = total;
+          }
         }
+        __syncthreads();
       }
-      __syncthreads();
     } else {
       float const slice_dot = row_reduce_sum<ThreadsPerRow>(thread_dot, workspace);
       if constexpr (DistributedSums) {
@@ -2999,12 +5408,36 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
         }
       }
     }
-    float const mean = workspace[0] * inv_n;
+    float mean = 0.0f;
+    if constexpr (UseMbarrierReduce && AllWarpsReduce) {
+      mean = row_sum * inv_n;
+    } else {
+      mean = workspace[0] * inv_n;
+    }
+    if constexpr (!DoubleBufferedSums && DelayClusterReuseBarrier &&
+                  InlineClusterBarrier) {
+      cluster_arrive_relaxed_inline();
+    }
     if constexpr (HasDresidualOut && StageDresidual) {
-      if (has_next) {
-        cp_async_wait_group<1>();
+      if constexpr (BulkStageDresidual) {
+        uint32_t const phase =
+            dres_stage == 0 ? dres_bulk_phase0 : dres_bulk_phase1;
+        if ((lane & 31) == 0) {
+          mbarrier_wait_parity_local(
+              dres_bulk_mbar + dres_stage, phase);
+        }
+        __syncwarp();
+        if (dres_stage == 0) {
+          dres_bulk_phase0 ^= 1;
+        } else {
+          dres_bulk_phase1 ^= 1;
+        }
       } else {
-        cp_async_wait_group<0>();
+        if (has_next) {
+          cp_async_wait_group<1>();
+        } else {
+          cp_async_wait_group<0>();
+        }
       }
     }
 
@@ -3035,19 +5468,32 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
         }
         sdx.elem[j] = grad;
       }
-      st_global_v4_f32(dx + row * row_stride + col_base,
-                       sdx.elem[0],
-                       sdx.elem[1],
-                       sdx.elem[2],
-                       sdx.elem[3]);
+      if constexpr (StreamingDxStore) {
+        st_global_cs_v4_f32(
+            dx + row * row_stride + col_base,
+            sdx.elem[0],
+            sdx.elem[1],
+            sdx.elem[2],
+            sdx.elem[3]);
+      } else {
+        st_global_v4_f32(
+            dx + row * row_stride + col_base,
+            sdx.elem[0],
+            sdx.elem[1],
+            sdx.elem[2],
+            sdx.elem[3]);
+      }
     }
 
     if constexpr (!DoubleBufferedSums && DelayClusterReuseBarrier) {
       if constexpr (InlineClusterBarrier) {
-        cluster_barrier_inline_relaxed();
+        cluster_wait_inline();
       } else {
         cluster.sync();
       }
+    }
+    if constexpr (BulkStageDresidual) {
+      __syncthreads();
     }
 
     if (has_next) {
@@ -3055,7 +5501,8 @@ void rmsnorm_bwd_contig_fp32_cluster_reg_kernel(
       for (int i = 0; i < MaxVecs; ++i) {
         raw_x_cache[i] = next_x[i];
         raw_dout_cache[i] = next_dout[i];
-        if constexpr (HasDresidualOut && !StageDresidual) {
+        if constexpr (HasDresidualOut && !StageDresidual &&
+                      !DelayDresidualLoad) {
           raw_dres_cache[i] = next_dres[i];
         }
       }
@@ -3191,6 +5638,93 @@ int sm_count_for_device(int device) {
   return cached_sm_count;
 }
 
+struct TmaDescriptorKey {
+  uintptr_t address;
+  int64_t M;
+  int64_t N;
+  int tile_elements;
+
+  bool operator==(TmaDescriptorKey const& other) const {
+    return address == other.address && M == other.M && N == other.N &&
+           tile_elements == other.tile_elements;
+  }
+};
+
+struct TmaDescriptorKeyHash {
+  size_t operator()(TmaDescriptorKey const& key) const {
+    size_t hash = std::hash<uintptr_t>{}(key.address);
+    hash ^= std::hash<int64_t>{}(key.M) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+    hash ^= std::hash<int64_t>{}(key.N) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+    hash ^= std::hash<int>{}(key.tile_elements) + 0x9e3779b9u + (hash << 6) +
+            (hash >> 2);
+    return hash;
+  }
+};
+
+CUtensorMap fp32_tma_descriptor(float const* ptr,
+                                int64_t M,
+                                int64_t N,
+                                int tile_elements) {
+  constexpr uint64_t kInnerElements = 256;
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(ptr) % 16 == 0,
+              "TMA global address must be 16-byte aligned");
+  TORCH_CHECK(N % int64_t(kInnerElements) == 0,
+              "TMA row width must be divisible by 256");
+  TORCH_CHECK(tile_elements % int(kInnerElements) == 0 &&
+                  tile_elements / int(kInnerElements) <= 256,
+              "invalid TMA tile size");
+
+  TmaDescriptorKey const key{
+      reinterpret_cast<uintptr_t>(ptr), M, N, tile_elements};
+  static std::mutex cache_mutex;
+  static std::unordered_map<TmaDescriptorKey, CUtensorMap, TmaDescriptorKeyHash> cache;
+  std::lock_guard<std::mutex> lock(cache_mutex);
+  auto const found = cache.find(key);
+  if (found != cache.end()) {
+    return found->second;
+  }
+
+  static std::once_flag init_flag;
+  std::call_once(init_flag, [] {
+    TORCH_CHECK(cuInit(0) == CUDA_SUCCESS, "cuInit failed");
+  });
+  uint64_t const outer_elements =
+      uint64_t(M) * (uint64_t(N) / kInnerElements);
+  TORCH_CHECK(outer_elements <= uint64_t(std::numeric_limits<uint32_t>::max()),
+              "TMA flattened dimension exceeds the descriptor limit");
+  cuuint64_t const global_dim[2] = {
+      kInnerElements,
+      outer_elements,
+  };
+  cuuint64_t const global_stride[1] = {
+      kInnerElements * sizeof(float),
+  };
+  cuuint32_t const box_dim[2] = {
+      uint32_t(kInnerElements),
+      uint32_t(tile_elements / int(kInnerElements)),
+  };
+  cuuint32_t const element_stride[2] = {1, 1};
+  alignas(64) CUtensorMap descriptor{};
+  CUresult const result = cuTensorMapEncodeTiled(
+      &descriptor,
+      CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+      2,
+      const_cast<float*>(ptr),
+      global_dim,
+      global_stride,
+      box_dim,
+      element_stride,
+      CU_TENSOR_MAP_INTERLEAVE_NONE,
+      CU_TENSOR_MAP_SWIZZLE_NONE,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(result == CUDA_SUCCESS,
+              "cuTensorMapEncodeTiled failed with error code ",
+              int(result));
+  cache.emplace(key, descriptor);
+  return descriptor;
+}
+
 size_t smem_bytes(int num_threads, int threads_per_row) {
   int const rows_per_block = num_threads / threads_per_row;
   int const warps_per_row = (threads_per_row + 31) / 32;
@@ -3205,20 +5739,23 @@ void launch_kernel(void const* kernel,
                    size_t smem,
                    cudaStream_t stream) {
   TORCH_CHECK(smem <= size_t(std::numeric_limits<int>::max()), "dynamic smem too large");
-  static std::mutex attr_mutex;
-  static std::unordered_map<void const*, size_t> max_smem_cache;
-  bool set_smem = false;
-  {
-    std::lock_guard<std::mutex> lock(attr_mutex);
-    size_t& previous = max_smem_cache[kernel];
-    if (smem > previous) {
-      previous = smem;
-      set_smem = true;
+  constexpr size_t kPortableDynamicSmem = 48 * 1024;
+  if (smem > kPortableDynamicSmem) {
+    static std::mutex attr_mutex;
+    static std::unordered_map<void const*, size_t> max_smem_cache;
+    bool set_smem = false;
+    {
+      std::lock_guard<std::mutex> lock(attr_mutex);
+      size_t& previous = max_smem_cache[kernel];
+      if (smem > previous) {
+        previous = smem;
+        set_smem = true;
+      }
     }
-  }
-  if (set_smem) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        int(smem)));
+    if (set_smem) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+    }
   }
   TORCH_CHECK(cudaLaunchKernel(kernel, grid, block, args, smem, stream) == cudaSuccess,
               "cudaLaunchKernel failed");
@@ -3232,20 +5769,23 @@ void launch_kernel_cluster(void const* kernel,
                            dim3 cluster_dim,
                            cudaStream_t stream) {
   TORCH_CHECK(smem <= size_t(std::numeric_limits<int>::max()), "dynamic smem too large");
-  static std::mutex attr_mutex;
-  static std::unordered_map<void const*, size_t> max_smem_cache;
-  bool set_smem = false;
-  {
-    std::lock_guard<std::mutex> lock(attr_mutex);
-    size_t& previous = max_smem_cache[kernel];
-    if (smem > previous) {
-      previous = smem;
-      set_smem = true;
+  constexpr size_t kPortableDynamicSmem = 48 * 1024;
+  if (smem > kPortableDynamicSmem) {
+    static std::mutex attr_mutex;
+    static std::unordered_map<void const*, size_t> max_smem_cache;
+    bool set_smem = false;
+    {
+      std::lock_guard<std::mutex> lock(attr_mutex);
+      size_t& previous = max_smem_cache[kernel];
+      if (smem > previous) {
+        previous = smem;
+        set_smem = true;
+      }
     }
-  }
-  if (set_smem) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        int(smem)));
+    if (set_smem) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+    }
   }
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeClusterDimension;
@@ -3275,15 +5815,37 @@ void launch_reduce_dw_partial(float* dw_partial,
   void* reduce_args[] = {&dw_partial, &dw, &partial_blocks_arg, &N_arg};
   dim3 reduce_block(256, 1, 1);
   if (use_column_reduce) {
+    dim3 column_block(128, 1, 1);
     dim3 reduce_grid(static_cast<unsigned>(N), 1, 1);
-    size_t reduce_smem = 8 * sizeof(float);
+    size_t reduce_smem = 4 * sizeof(float);
     auto reduce_kernel = rmsnorm_reduce_dw_partial_kernel;
-    launch_kernel(reinterpret_cast<void const*>(reduce_kernel), reduce_grid, reduce_block,
+    launch_kernel(reinterpret_cast<void const*>(reduce_kernel), reduce_grid, column_block,
                   reduce_args, reduce_smem, stream);
     return;
   }
 
   if (N == 2048 || N == 4096 || N == 8192 || N == 16384) {
+    if (N == 16384) {
+      dim3 reduce_grid(static_cast<unsigned>((N + 255) / 256), 1, 1);
+      size_t reduce_smem = 0;
+      void const* reduce_kernel = reinterpret_cast<void const*>(
+          partial_blocks == 48
+              ? rmsnorm_reduce_dw_partial_16384x48_kernel
+              : rmsnorm_reduce_dw_partial_wide_tile_kernel<64, 256>);
+      if (partial_blocks != 48) {
+        reduce_grid =
+            dim3(static_cast<unsigned>((N + 63) / 64), 1, 1);
+        reduce_smem = 4 * 64 * sizeof(float);
+      }
+      launch_kernel(
+          reduce_kernel,
+          reduce_grid,
+          reduce_block,
+          reduce_args,
+          reduce_smem,
+          stream);
+      return;
+    }
     dim3 reduce_grid(static_cast<unsigned>((N + 15) / 16), 1, 1);
     size_t reduce_smem = 16 * 16 * sizeof(float);
     auto reduce_kernel = rmsnorm_reduce_dw_partial_tile16_kernel;
@@ -3597,6 +6159,87 @@ bool try_launch_fwd_contig(torch::Tensor const& x_t,
   return false;
 }
 
+bool try_launch_fwd_contig_fp32_1024_preload_w(torch::Tensor const& x_t,
+                                               torch::Tensor const& weight_t,
+                                               torch::Tensor const& out_t,
+                                               double eps,
+                                               cudaStream_t stream) {
+  if (x_t.size(1) != 1024) {
+    return false;
+  }
+  auto const* x = x_t.const_data_ptr<float>();
+  auto const* weight = weight_t.data_ptr<float>();
+  auto* out = out_t.data_ptr<float>();
+  float const* bias = nullptr;
+  float* rstd = nullptr;
+  float const* residual = nullptr;
+  float* residual_out = nullptr;
+  int64_t M = x_t.size(0);
+  int64_t N = 1024;
+  float eps_arg = static_cast<float>(eps);
+  constexpr int kThreadsPerRow = 128;
+  constexpr int kNumThreads = 256;
+  constexpr int kMaxVecs = 2;
+  constexpr int kRowsPerBlock = kNumThreads / kThreadsPerRow;
+  dim3 grid(static_cast<unsigned>((M + kRowsPerBlock - 1) / kRowsPerBlock), 1, 1);
+  dim3 block(kNumThreads, 1, 1);
+  size_t smem = smem_bytes(kNumThreads, kThreadsPerRow);
+  auto kernel = rmsnorm_fwd_contig_kernel<float, kThreadsPerRow, kNumThreads, kMaxVecs,
+                                         false, false, true>;
+  void* args[] = {
+      const_cast<float**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<float**>(&bias),
+      const_cast<float**>(&residual),
+      &out,
+      &residual_out,
+      &rstd,
+      &M,
+      &N,
+      &eps_arg,
+  };
+  launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
+  return true;
+}
+
+template <int ThreadsPerRow, int NumThreads, int MaxVecs, bool PreloadWeight>
+bool launch_fwd_contig_fp32_plain_direct(torch::Tensor const& x_t,
+                                         torch::Tensor const& weight_t,
+                                         torch::Tensor const& out_t,
+                                         double eps,
+                                         cudaStream_t stream) {
+  auto const* x = x_t.const_data_ptr<float>();
+  auto const* weight = weight_t.const_data_ptr<float>();
+  auto* out = out_t.data_ptr<float>();
+  float const* bias = nullptr;
+  float const* residual = nullptr;
+  float* residual_out = nullptr;
+  float* rstd = nullptr;
+  int64_t M = x_t.size(0);
+  int64_t N = x_t.size(1);
+  float eps_arg = static_cast<float>(eps);
+  constexpr int kRowsPerBlock = NumThreads / ThreadsPerRow;
+  dim3 grid(static_cast<unsigned>((M + kRowsPerBlock - 1) / kRowsPerBlock), 1, 1);
+  dim3 block(NumThreads, 1, 1);
+  size_t smem = smem_bytes(NumThreads, ThreadsPerRow);
+  auto kernel = rmsnorm_fwd_contig_kernel<
+      float, ThreadsPerRow, NumThreads, MaxVecs, false, false, PreloadWeight>;
+  void* args[] = {
+      const_cast<float**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<float**>(&bias),
+      const_cast<float**>(&residual),
+      &out,
+      &residual_out,
+      &rstd,
+      &M,
+      &N,
+      &eps_arg,
+  };
+  launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
+  return true;
+}
+
 bool try_launch_fwd_contig_fp32_preload_w(torch::Tensor const& x_t,
                                           torch::Tensor const& weight_t,
                                           torch::Tensor const& out_t,
@@ -3623,15 +6266,8 @@ bool try_launch_fwd_contig_fp32_preload_w(torch::Tensor const& x_t,
       &eps_arg,
   };
   if (N == 4096) {
-    constexpr int kThreadsPerRow512 = 512;
-    constexpr int kNumThreads512 = 512;
-    dim3 grid(static_cast<unsigned>(M), 1, 1);
-    dim3 block(kNumThreads512, 1, 1);
-    size_t smem = smem_bytes(kNumThreads512, kThreadsPerRow512);
-    auto kernel =
-        rmsnorm_fwd_contig_fp32_preload_w_kernel<kThreadsPerRow512, kNumThreads512, 2>;
-    launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
-    return true;
+    return launch_fwd_contig_fp32_plain_direct<256, 256, 4, true>(
+        x_t, weight_t, out_t, eps, stream);
   }
   constexpr int kThreadsPerRow = 128;
   constexpr int kMaxVecs = 16;
@@ -3705,7 +6341,9 @@ template <typename T,
           bool kCacheXSmem = false,
           int kRegCacheVecs = 0,
           int kTailSmemStartVec = 0,
-          int kThreadsPerRow = 256>
+          int kThreadsPerRow = 256,
+          bool kUseWeightPolicy = true,
+          bool kPreloadWeight = false>
 bool try_launch_fwd_contig_cluster_impl(torch::Tensor const& x_t,
                                         torch::Tensor const& weight_t,
                                         torch::Tensor const& out_t,
@@ -3727,7 +6365,8 @@ bool try_launch_fwd_contig_cluster_impl(torch::Tensor const& x_t,
   float eps_arg = static_cast<float>(eps);
   dim3 grid(static_cast<unsigned>(M * kClusterN), 1, 1);
   dim3 block(kThreadsPerRow, 1, 1);
-  size_t smem = 32 * sizeof(float) + (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
+  size_t smem = 32 * sizeof(float) +
+                (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
                 sizeof(uint64_t) + 256;
   if constexpr (kCacheXSmem) {
     smem += sizeof(uint4) * size_t(kThreadsPerRow) * size_t(kMaxVecs);
@@ -3745,9 +6384,23 @@ bool try_launch_fwd_contig_cluster_impl(torch::Tensor const& x_t,
   };
   auto kernel =
       rmsnorm_fwd_cluster_kernel<T, kClusterN, kThreadsPerRow, kMaxVecs, kCacheXSmem,
-                                 kRegCacheVecs, kTailSmemStartVec>;
-  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, args, smem,
-                        dim3(kClusterN, 1, 1), stream);
+                                 kRegCacheVecs, kTailSmemStartVec, kUseWeightPolicy,
+                                 kPreloadWeight>;
+  if constexpr (kClusterN > 8) {
+    static std::once_flag cluster_attr_flag;
+    std::call_once(cluster_attr_flag, [&] {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      C10_CUDA_CHECK(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    });
+  }
+  if constexpr (kClusterN == 1) {
+    launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
+  } else {
+    launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, args, smem,
+                          dim3(kClusterN, 1, 1), stream);
+  }
   return true;
 }
 
@@ -3760,7 +6413,7 @@ bool try_launch_fwd_contig_cluster(torch::Tensor const& x_t,
   int64_t const N = x_t.size(1);
   if constexpr (sizeof(T) == 2) {
     if (N == 32768) {
-      return try_launch_fwd_contig_cluster_impl<T, 2, 8, false, 6>(
+      return try_launch_fwd_contig_cluster_impl<T, 2, 8, true, 0>(
           x_t, weight_t, out_t, eps, stream);
     }
     if (N == 65536) {
@@ -3791,6 +6444,11 @@ bool try_launch_fwd_contig_cluster(torch::Tensor const& x_t,
       }
     }
   } else if constexpr (sizeof(T) == 4) {
+    if (N == 16384) {
+      return try_launch_fwd_contig_cluster_impl<
+          T, 2, 8, false, 8, 0, 256, true, true>(
+          x_t, weight_t, out_t, eps, stream);
+    }
     if (N == 32768) {
       return try_launch_fwd_contig_cluster_impl<T, 4, 8, false, 8>(
           x_t, weight_t, out_t, eps, stream);
@@ -3804,11 +6462,292 @@ bool try_launch_fwd_contig_cluster(torch::Tensor const& x_t,
           x_t, weight_t, out_t, eps, stream);
     }
     if (N == 262144) {
-      // 512-thread B200 shape: vectors 0..9 stay in registers through output,
-      // and 10..15 are staged in smem. This avoids the second x read without
-      // the occupancy loss of caching the whole CTA tile.
-      return try_launch_fwd_contig_cluster_impl<T, 8, 16, false, 10, 10, 512>(
+      return try_launch_fwd_contig_cluster_impl<T, 16, 16, true, 0>(
           x_t, weight_t, out_t, eps, stream);
+    }
+  }
+  return false;
+}
+
+template <typename T,
+          int kClusterN,
+          int kMaxVecs,
+          int kThreadsPerRow,
+          bool kReloadFromSmem,
+          bool kHasRstd>
+bool try_launch_fwd_contig_cluster_residual_impl(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& residual_t,
+    torch::Tensor const& out_t,
+    torch::Tensor const& residual_out_t,
+    torch::Tensor const& rstd_t,
+    double eps,
+    cudaStream_t stream) {
+  constexpr int64_t kSegmentCols =
+      int64_t(kThreadsPerRow) * Vec128<T>::kElements * kMaxVecs;
+  constexpr int64_t kSupportedN = int64_t(kClusterN) * kSegmentCols;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != kSupportedN) {
+    return false;
+  }
+
+  auto const* x = reinterpret_cast<T const*>(x_t.const_data_ptr());
+  auto const* weight = weight_t.data_ptr<float>();
+  auto const* residual = reinterpret_cast<T const*>(residual_t.const_data_ptr());
+  auto* out = reinterpret_cast<T*>(out_t.data_ptr());
+  auto* residual_out = reinterpret_cast<T*>(residual_out_t.data_ptr());
+  float* rstd = kHasRstd ? rstd_t.data_ptr<float>() : nullptr;
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  float eps_arg = static_cast<float>(eps);
+  dim3 grid(static_cast<unsigned>(M * kClusterN), 1, 1);
+  dim3 block(kThreadsPerRow, 1, 1);
+  size_t smem = size_t(kSegmentCols) * 2 * sizeof(T) +
+                size_t(kThreadsPerRow / 32) * size_t(kClusterN) * sizeof(float) +
+                sizeof(uint64_t);
+  void* args[] = {
+      const_cast<T**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<T**>(&residual),
+      &out,
+      &residual_out,
+      &rstd,
+      &M_arg,
+      &N_arg,
+      &eps_arg,
+  };
+  auto kernel = rmsnorm_fwd_residual_cluster_kernel<
+      T, kClusterN, kThreadsPerRow, kMaxVecs, kReloadFromSmem, kHasRstd>;
+  int const carveout = smem <= 96 * 1024 ? 50 : 75;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+  if constexpr (kClusterN > 8) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  }
+  if constexpr (kClusterN == 1) {
+    launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
+  } else {
+    launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, args, smem,
+                          dim3(kClusterN, 1, 1), stream);
+  }
+  return true;
+}
+
+template <int kClusterN,
+          int kMaxVecs,
+          int kThreadsPerRow,
+          int kNumThreads,
+          bool kHasRstd,
+          bool kUseCgLoads,
+          bool kEarlyResidualStore>
+bool try_launch_fwd_contig_cluster_residual_reg_impl(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& residual_t,
+    torch::Tensor const& out_t,
+    torch::Tensor const& residual_out_t,
+    torch::Tensor const& rstd_t,
+    double eps,
+    cudaStream_t stream) {
+  constexpr int64_t kSegmentCols =
+      int64_t(kThreadsPerRow) * Vec128<float>::kElements * kMaxVecs;
+  constexpr int64_t kSupportedN = int64_t(kClusterN) * kSegmentCols;
+  constexpr int kRowsPerBlock = kNumThreads / kThreadsPerRow;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != kSupportedN) {
+    return false;
+  }
+
+  auto const* x = x_t.const_data_ptr<float>();
+  auto const* weight = weight_t.const_data_ptr<float>();
+  auto const* residual = residual_t.const_data_ptr<float>();
+  auto* out = out_t.data_ptr<float>();
+  auto* residual_out = residual_out_t.data_ptr<float>();
+  float* rstd = kHasRstd ? rstd_t.data_ptr<float>() : nullptr;
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  float eps_arg = static_cast<float>(eps);
+  dim3 grid(
+      static_cast<unsigned>(
+          ((M + kRowsPerBlock - 1) / kRowsPerBlock) * kClusterN),
+      1,
+      1);
+  dim3 block(kNumThreads, 1, 1);
+  size_t smem = size_t(kRowsPerBlock) * 32 * sizeof(float) +
+                size_t(kRowsPerBlock) * size_t(kThreadsPerRow / 32) *
+                    size_t(kClusterN) * sizeof(float) +
+                sizeof(uint64_t) + 256;
+  void* args[] = {
+      const_cast<float**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<float**>(&residual),
+      &out,
+      &residual_out,
+      &rstd,
+      &M_arg,
+      &N_arg,
+      &eps_arg,
+  };
+  auto kernel = rmsnorm_fwd_residual_fp32_cluster_reg_kernel<
+      kClusterN,
+      kThreadsPerRow,
+      kNumThreads,
+      kMaxVecs,
+      kHasRstd,
+      kUseCgLoads,
+      kEarlyResidualStore>;
+  if constexpr (kClusterN > 8) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  }
+  if constexpr (kClusterN == 1) {
+    launch_kernel(
+        reinterpret_cast<void const*>(kernel), grid, block, args, smem, stream);
+  } else {
+    launch_kernel_cluster(reinterpret_cast<void const*>(kernel),
+                          grid,
+                          block,
+                          args,
+                          smem,
+                          dim3(kClusterN, 1, 1),
+                          stream);
+  }
+  return true;
+}
+
+template <int kClusterN,
+          int kMaxVecs,
+          int kThreadsPerRow,
+          int kNumThreads,
+          bool kUseCgLoads,
+          bool kEarlyResidualStore>
+bool try_launch_fwd_contig_cluster_residual_reg_rstd(
+    bool has_rstd,
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& residual_t,
+    torch::Tensor const& out_t,
+    torch::Tensor const& residual_out_t,
+    torch::Tensor const& rstd_t,
+    double eps,
+    cudaStream_t stream) {
+  if (has_rstd) {
+    return try_launch_fwd_contig_cluster_residual_reg_impl<
+        kClusterN,
+        kMaxVecs,
+        kThreadsPerRow,
+        kNumThreads,
+        true,
+        kUseCgLoads,
+        kEarlyResidualStore>(
+        x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+  }
+  return try_launch_fwd_contig_cluster_residual_reg_impl<
+      kClusterN,
+      kMaxVecs,
+      kThreadsPerRow,
+      kNumThreads,
+      false,
+      kUseCgLoads,
+      kEarlyResidualStore>(
+      x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+}
+
+template <typename T,
+          int kClusterN,
+          int kMaxVecs,
+          int kThreadsPerRow,
+          bool kReloadFromSmem>
+bool try_launch_fwd_contig_cluster_residual_rstd(
+    bool has_rstd,
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& residual_t,
+    torch::Tensor const& out_t,
+    torch::Tensor const& residual_out_t,
+    torch::Tensor const& rstd_t,
+    double eps,
+  cudaStream_t stream) {
+  if (has_rstd) {
+    return try_launch_fwd_contig_cluster_residual_impl<
+        T, kClusterN, kMaxVecs, kThreadsPerRow, kReloadFromSmem, true>(
+        x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+  }
+  return try_launch_fwd_contig_cluster_residual_impl<
+      T, kClusterN, kMaxVecs, kThreadsPerRow, kReloadFromSmem, false>(
+      x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+}
+
+template <typename T>
+bool try_launch_fwd_contig_cluster_residual(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& residual_t,
+    torch::Tensor const& out_t,
+    torch::Tensor const& residual_out_t,
+    torch::Tensor const& rstd_t,
+    double eps,
+    cudaStream_t stream) {
+  int64_t const N = x_t.size(1);
+  bool const has_rstd = rstd_t.numel() != 0;
+  if constexpr (sizeof(T) == 2) {
+    if (N == 32768) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 8, 4, 128, false>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 65536) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 8, 4, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 131072) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 8, 8, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 262144) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 16, 8, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+  } else {
+    if (N == 2048) {
+      return try_launch_fwd_contig_cluster_residual_reg_rstd<
+          1, 4, 128, 128, true, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps,
+          stream);
+    }
+    if (N == 4096) {
+      return try_launch_fwd_contig_cluster_residual_reg_rstd<
+          4, 2, 128, 256, true, false>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps,
+          stream);
+    }
+    if (N == 8192) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 2, 4, 256, false>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 16384) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 2, 8, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 32768) {
+      return try_launch_fwd_contig_cluster_residual_reg_rstd<
+          8, 4, 256, 256, false, false>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 65536) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 8, 8, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 131072) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 16, 8, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+    }
+    if (N == 262144) {
+      return try_launch_fwd_contig_cluster_residual_rstd<T, 16, 16, 256, true>(
+          has_rstd, x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
     }
   }
   return false;
@@ -3987,6 +6926,8 @@ int fast_bwd_partial_blocks(int64_t N, int device) {
   int multiple = 1;
   if (N <= 256) {
     multiple = 16;
+  } else if (N == 512) {
+    multiple = 10;
   } else if (N <= 1024) {
     multiple = 8;
   } else if (N <= 2048) {
@@ -4152,7 +7093,8 @@ bool try_launch_bwd_contig(torch::Tensor const& x_t,
   int partial_blocks = fast_bwd_partial_blocks(N, x_t.get_device());
   if constexpr (sizeof(T) == 4) {
     if (N == 4096) {
-      partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+      // The 256-thread specialization evenly partitions this benchmark shape.
+      partial_blocks = 256;
     }
   }
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
@@ -4308,7 +7250,8 @@ bool try_launch_bwd_contig_fp32_32768_wide(torch::Tensor const& x_t,
   if (N != 32768) {
     return false;
   }
-  int const partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  int const partial_blocks =
+      std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
   auto const* x = x_t.const_data_ptr<float>();
   auto const* weight = weight_t.data_ptr<float>();
@@ -4355,7 +7298,8 @@ bool try_launch_bwd_contig_fp32_16384_smem_dw(torch::Tensor const& x_t,
     return false;
   }
 
-  int const partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  int const partial_blocks =
+      std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
 
   auto const* x = x_t.const_data_ptr<float>();
@@ -4406,9 +7350,9 @@ bool try_launch_bwd_contig_fp32_16384_cluster_reg_residual(
     return false;
   }
 
-  // This residual fp32 16K path is memory-throughput limited; a deeper persistent
-  // queue improves scheduling enough to offset the larger final dW reduction.
-  int const partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 6, 1);
+  // Bulk-stage dresidual_out so this kernel can sustain a deeper single wave.
+  // Sixty-four clusters fill the B200 without the second-wave cliff.
+  constexpr int partial_blocks = 64;
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
 
   auto const* x = x_t.const_data_ptr<float>();
@@ -4420,10 +7364,7 @@ bool try_launch_bwd_contig_fp32_16384_cluster_reg_residual(
   auto* dw_partial = partial.data_ptr<float>();
   int64_t M_arg = M;
   int64_t N_arg = N;
-  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
   dim3 block(kThreadsPerRow, 1, 1);
-  size_t smem = 32 * sizeof(float) + (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
-                sizeof(uint64_t) + 256;
   void* kernel_args[] = {
       const_cast<float**>(&x),
       const_cast<float**>(&weight),
@@ -4435,12 +7376,18 @@ bool try_launch_bwd_contig_fp32_16384_cluster_reg_residual(
       &M_arg,
       &N_arg,
   };
+  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
+  size_t const smem = 32 * sizeof(float) +
+                      (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
+                      sizeof(uint64_t) +
+                      2 * kThreadsPerRow * kMaxVecs * sizeof(uint4) +
+                      2 * sizeof(uint64_t) + 256;
   auto kernel =
-      rmsnorm_bwd_contig_fp32_cluster_reg_kernel<kClusterN, kThreadsPerRow, kMaxVecs, false,
-                                                 false, true, true, false, 2, true, false, true,
-                                                 true>;
-  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, kernel_args, smem,
-                        dim3(kClusterN, 1, 1), stream);
+      rmsnorm_bwd_contig_fp32_cluster_reg_kernel<
+          kClusterN, kThreadsPerRow, kMaxVecs, false, false, true, true,
+          false, 2, true, true, true, true, true, true>;
+  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block,
+                        kernel_args, smem, dim3(kClusterN, 1, 1), stream);
 
   float* dw = dw_t.data_ptr<float>();
   launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
@@ -4538,7 +7485,7 @@ bool try_launch_bwd_contig_fp32_8192_cp_async(torch::Tensor const& x_t,
     return false;
   }
 
-  int const partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 3, 1);
+  constexpr int partial_blocks = 289;
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
   auto const* x = x_t.const_data_ptr<float>();
   auto const* weight = weight_t.data_ptr<float>();
@@ -4708,10 +7655,7 @@ bool try_launch_bwd_contig_half_cp_async_residual(torch::Tensor const& x_t,
   int64_t const N = x_t.size(1);
   int threads_per_row = 0;
   int max_vecs = 0;
-  if (N == 512) {
-    threads_per_row = 64;
-    max_vecs = 1;
-  } else if (N == 4096) {
+  if (N == 4096) {
     threads_per_row = 256;
     max_vecs = 2;
   } else if (N == 16384) {
@@ -4735,7 +7679,8 @@ bool try_launch_bwd_contig_half_cp_async_residual(torch::Tensor const& x_t,
   int64_t N_arg = N;
   dim3 grid(static_cast<unsigned>(partial_blocks), 1, 1);
   dim3 block(static_cast<unsigned>(threads_per_row), 1, 1);
-  size_t smem = 3 * 2 * size_t(threads_per_row) * size_t(max_vecs) * sizeof(uint4) +
+  size_t smem =
+      3 * 2 * size_t(threads_per_row) * size_t(max_vecs) * sizeof(uint4) +
                 32 * sizeof(float) + 256;
   void* kernel_args[] = {
       const_cast<T**>(&x),
@@ -4748,10 +7693,7 @@ bool try_launch_bwd_contig_half_cp_async_residual(torch::Tensor const& x_t,
       &M_arg,
       &N_arg,
   };
-  if (N == 512) {
-    auto kernel = rmsnorm_bwd_contig_cp_async_kernel<T, 64, 1, 512, true>;
-    launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, kernel_args, smem, stream);
-  } else if (N == 4096) {
+  if (N == 4096) {
     auto kernel = rmsnorm_bwd_contig_cp_async_kernel<T, 256, 2, 4096, true>;
     launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, kernel_args, smem, stream);
   } else if (N == 16384) {
@@ -4761,6 +7703,65 @@ bool try_launch_bwd_contig_half_cp_async_residual(torch::Tensor const& x_t,
 
   float* dw = dw_t.data_ptr<float>();
   launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
+  return true;
+}
+
+template <typename T>
+bool try_launch_bwd_contig_half_512_two_row_residual(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& dout_t,
+    torch::Tensor const& rstd_t,
+    torch::Tensor const& dresidual_out_t,
+    torch::Tensor const& dx_t,
+    torch::Tensor const& dw_t,
+    cudaStream_t stream) {
+  static_assert(sizeof(T) == 2);
+  constexpr int kNumThreads = 128;
+  constexpr int kStages = 3;
+  constexpr int kStageVecs = kNumThreads;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != 512) {
+    return false;
+  }
+
+  int const partial_blocks =
+      std::max(sm_count_for_device(x_t.get_device()) * 8, 1);
+  auto partial =
+      torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
+  auto const* x = reinterpret_cast<T const*>(x_t.const_data_ptr());
+  auto const* weight = weight_t.data_ptr<float>();
+  auto const* dout = reinterpret_cast<T const*>(dout_t.const_data_ptr());
+  auto const* rstd = rstd_t.data_ptr<float>();
+  auto const* dresidual_out =
+      reinterpret_cast<T const*>(dresidual_out_t.const_data_ptr());
+  auto* dx = reinterpret_cast<T*>(dx_t.data_ptr());
+  auto* dw_partial = partial.data_ptr<float>();
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  dim3 grid(static_cast<unsigned>(partial_blocks), 1, 1);
+  dim3 block(kNumThreads, 1, 1);
+  size_t smem =
+      2 * size_t(kStages) * size_t(kStageVecs) * sizeof(uint4) +
+      32 * sizeof(float) + 256;
+  void* kernel_args[] = {
+      const_cast<T**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<T**>(&dout),
+      const_cast<float**>(&rstd),
+      &dx,
+      const_cast<T**>(&dresidual_out),
+      &dw_partial,
+      &M_arg,
+      &N_arg,
+  };
+  auto kernel = rmsnorm_bwd_contig_half_512_two_row_residual_kernel<T>;
+  launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, kernel_args,
+                smem, stream);
+
+  float* dw = dw_t.data_ptr<float>();
+  launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, true);
   return true;
 }
 
@@ -4830,15 +7831,74 @@ bool try_launch_bwd_contig_half_8192_tpr1024_residual(torch::Tensor const& x_t,
   return true;
 }
 
-
 template <typename T>
+bool try_launch_bwd_contig_half_8192_reload_residual(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& dout_t,
+    torch::Tensor const& rstd_t,
+    torch::Tensor const& dresidual_out_t,
+    torch::Tensor const& dx_t,
+    torch::Tensor const& dw_t,
+    cudaStream_t stream) {
+  static_assert(sizeof(T) == 2);
+  constexpr int kThreadsPerRow = 256;
+  constexpr int kMaxVecs = 4;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != 8192) {
+    return false;
+  }
+
+  int const partial_blocks =
+      std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  auto partial =
+      torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
+  auto const* x = reinterpret_cast<T const*>(x_t.const_data_ptr());
+  auto const* weight = weight_t.data_ptr<float>();
+  auto const* dout = reinterpret_cast<T const*>(dout_t.const_data_ptr());
+  auto const* rstd = rstd_t.data_ptr<float>();
+  auto const* dresidual_out =
+      reinterpret_cast<T const*>(dresidual_out_t.const_data_ptr());
+  auto* dx = reinterpret_cast<T*>(dx_t.data_ptr());
+  auto* dw_partial = partial.data_ptr<float>();
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  dim3 grid(static_cast<unsigned>(partial_blocks), 1, 1);
+  dim3 block(kThreadsPerRow, 1, 1);
+  size_t smem = 4 * size_t(kThreadsPerRow) * size_t(kMaxVecs) *
+                    sizeof(uint4) +
+                32 * sizeof(float) + 256;
+  void* kernel_args[] = {
+      const_cast<T**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<T**>(&dout),
+      const_cast<float**>(&rstd),
+      &dx,
+      const_cast<T**>(&dresidual_out),
+      &dw_partial,
+      &M_arg,
+      &N_arg,
+  };
+  auto kernel = rmsnorm_bwd_contig_half_8192_reload_residual_kernel<T>;
+  launch_kernel(reinterpret_cast<void const*>(kernel), grid, block, kernel_args,
+                smem, stream);
+
+  float* dw = dw_t.data_ptr<float>();
+  launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
+  return true;
+}
+
+
+template <typename T, bool HasDresidualOut = false>
 bool try_launch_bwd_contig_half_65536_cluster(torch::Tensor const& x_t,
                                               torch::Tensor const& weight_t,
                                               torch::Tensor const& dout_t,
                                               torch::Tensor const& rstd_t,
                                               torch::Tensor const& dx_t,
                                               torch::Tensor const& dw_t,
-                                              cudaStream_t stream) {
+                                              cudaStream_t stream,
+                                              T const* dresidual_out = nullptr) {
   constexpr int kClusterN = 2;
   constexpr int kThreadsPerRow = 512;
   constexpr int kMaxVecs = 8;
@@ -4850,6 +7910,57 @@ bool try_launch_bwd_contig_half_65536_cluster(torch::Tensor const& x_t,
     return false;
   }
   int const partial_blocks = sm_count_for_device(x_t.get_device());
+  auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
+  auto const* x = reinterpret_cast<T const*>(x_t.const_data_ptr());
+  auto const* weight = weight_t.data_ptr<float>();
+  auto const* dout = reinterpret_cast<T const*>(dout_t.const_data_ptr());
+  auto const* rstd = rstd_t.data_ptr<float>();
+  auto* dx = reinterpret_cast<T*>(dx_t.data_ptr());
+  auto* dw_partial = partial.data_ptr<float>();
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  void* args[] = {
+      const_cast<T**>(&x), const_cast<float**>(&weight), const_cast<T**>(&dout),
+      const_cast<float**>(&rstd), &dx, const_cast<T**>(&dresidual_out), &dw_partial,
+      &M_arg, &N_arg,
+  };
+  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
+  dim3 block(kThreadsPerRow, 1, 1);
+  size_t smem = 2 * size_t(kThreadsPerRow) * size_t(kMaxVecs) * sizeof(uint4) +
+                size_t(kSharedDwVecs) * size_t(Vec128<T>::kElements) *
+                    size_t(kThreadsPerRow) * sizeof(float) +
+                (32 + kClusterN) * sizeof(float) + 256;
+  auto kernel =
+      rmsnorm_bwd_fullrow_dx_only_kernel<T, kThreadsPerRow, kMaxVecs, 65536,
+                                          kDwVecs, kSharedDwVecs, HasDresidualOut, kClusterN>;
+  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, args, smem,
+                        dim3(kClusterN, 1, 1), stream);
+  float* dw = dw_t.data_ptr<float>();
+  launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
+  return true;
+}
+
+template <typename T>
+bool try_launch_bwd_contig_half_131072_cluster(torch::Tensor const& x_t,
+                                               torch::Tensor const& weight_t,
+                                               torch::Tensor const& dout_t,
+                                               torch::Tensor const& rstd_t,
+                                               torch::Tensor const& dx_t,
+                                               torch::Tensor const& dw_t,
+                                               cudaStream_t stream) {
+  constexpr int kClusterN = 4;
+  constexpr int kThreadsPerRow = 512;
+  constexpr int kMaxVecs = 8;
+  constexpr int kDwVecs = 4;
+  constexpr int kSharedDwVecs = 4;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != 131072) {
+    return false;
+  }
+
+  int const partial_blocks =
+      std::max((sm_count_for_device(x_t.get_device()) * 8 + 8) / 9, 1);
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
   auto const* x = reinterpret_cast<T const*>(x_t.const_data_ptr());
   auto const* weight = weight_t.data_ptr<float>();
@@ -4871,8 +7982,10 @@ bool try_launch_bwd_contig_half_65536_cluster(torch::Tensor const& x_t,
                 size_t(kSharedDwVecs) * size_t(Vec128<T>::kElements) *
                     size_t(kThreadsPerRow) * sizeof(float) +
                 (32 + kClusterN) * sizeof(float) + 256;
-  auto kernel = rmsnorm_bwd_fullrow_dx_only_kernel<T, kThreadsPerRow, kMaxVecs, 65536,
+  auto kernel = rmsnorm_bwd_fullrow_dx_only_kernel<T, kThreadsPerRow, kMaxVecs, 131072,
                                                     kDwVecs, kSharedDwVecs, false, kClusterN>;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
   launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, args, smem,
                         dim3(kClusterN, 1, 1), stream);
   float* dw = dw_t.data_ptr<float>();
@@ -5042,6 +8155,222 @@ bool try_launch_bwd_contig_fp32_8192_cluster_reg(torch::Tensor const& x_t,
   return true;
 }
 
+bool try_launch_bwd_contig_fp32_65536_cluster_direct_residual(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& dout_t,
+    torch::Tensor const& rstd_t,
+    torch::Tensor const& dresidual_out_t,
+    torch::Tensor const& dx_t,
+    torch::Tensor const& dw_t,
+    cudaStream_t stream) {
+  constexpr int kClusterN = 8;
+  constexpr int kThreadsPerRow = 256;
+  constexpr int kMaxVecs = 8;
+  constexpr int kWarpsPerRow = kThreadsPerRow / 32;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  if (N != 65536) {
+    return false;
+  }
+
+  int const partial_blocks =
+      std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  auto partial =
+      torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
+  auto const* x = x_t.const_data_ptr<float>();
+  auto const* weight = weight_t.const_data_ptr<float>();
+  auto const* dout = dout_t.const_data_ptr<float>();
+  auto const* rstd = rstd_t.const_data_ptr<float>();
+  auto const* dresidual_out = dresidual_out_t.const_data_ptr<float>();
+  auto* dx = dx_t.data_ptr<float>();
+  auto* dw_partial = partial.data_ptr<float>();
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
+  dim3 block(kThreadsPerRow, 1, 1);
+  size_t const smem =
+      2 * size_t(kWarpsPerRow * kClusterN) * sizeof(float) +
+      4 * sizeof(uint64_t);
+  void* kernel_args[] = {
+      const_cast<float**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<float**>(&dout),
+      const_cast<float**>(&rstd),
+      &dx,
+      const_cast<float**>(&dresidual_out),
+      &dw_partial,
+      &M_arg,
+      &N_arg,
+  };
+  auto kernel = rmsnorm_bwd_contig_fp32_cluster_direct_residual_kernel<
+      kClusterN, kThreadsPerRow, kMaxVecs>;
+  launch_kernel_cluster(reinterpret_cast<void const*>(kernel),
+                        grid,
+                        block,
+                        kernel_args,
+                        smem,
+                        dim3(kClusterN, 1, 1),
+                        stream);
+
+  float* dw = dw_t.data_ptr<float>();
+  launch_reduce_dw_partial(
+      dw_partial, dw, partial_blocks, N, stream, false);
+  return true;
+}
+
+template <int ThreadsPerRow,
+          int MaxVecs,
+          bool ReloadX,
+          bool HasDresidualOut,
+          bool RetainBoth = false,
+          bool UseTma = false,
+          bool StageDresidual = UseTma && HasDresidualOut,
+          int ClusterN = 16,
+          bool ReloadBoth = false>
+void launch_bwd_contig_fp32_cluster_staged(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& dout_t,
+    torch::Tensor const& rstd_t,
+    float const* dresidual_out,
+    torch::Tensor const& dx_t,
+    torch::Tensor const& dw_t,
+    cudaStream_t stream) {
+  constexpr int kTileVecs = ThreadsPerRow * MaxVecs;
+  constexpr int64_t kStaticN =
+      int64_t(ClusterN) * kTileVecs * Vec128<float>::kElements;
+  constexpr int kWarpsPerRow = ThreadsPerRow / 32;
+  int64_t const M = x_t.size(0);
+  int64_t const N = x_t.size(1);
+  TORCH_CHECK(N == kStaticN, "staged backward shape mismatch");
+
+  int partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  if constexpr (kStaticN == 131072 && !HasDresidualOut) {
+    partial_blocks = 259;
+  }
+  auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
+  auto const* x = x_t.const_data_ptr<float>();
+  auto const* weight = weight_t.const_data_ptr<float>();
+  auto const* dout = dout_t.const_data_ptr<float>();
+  auto const* rstd = rstd_t.const_data_ptr<float>();
+  auto* dx = dx_t.data_ptr<float>();
+  auto* dw_partial = partial.data_ptr<float>();
+  int64_t M_arg = M;
+  int64_t N_arg = N;
+  alignas(64) CUtensorMap x_tma{};
+  alignas(64) CUtensorMap dout_tma{};
+  alignas(64) CUtensorMap dresidual_tma{};
+  if constexpr (UseTma) {
+    constexpr int kSegmentCols =
+        kTileVecs * Vec128<float>::kElements;
+    constexpr int kTmaTileCols =
+        kSegmentCols > 4096 ? 4096 : kSegmentCols;
+    x_tma = fp32_tma_descriptor(x, M, N, kTmaTileCols);
+    dout_tma = fp32_tma_descriptor(dout, M, N, kTmaTileCols);
+    if constexpr (StageDresidual) {
+      dresidual_tma =
+          fp32_tma_descriptor(dresidual_out, M, N, kTmaTileCols);
+    }
+  }
+  dim3 grid(static_cast<unsigned>(partial_blocks * ClusterN), 1, 1);
+  dim3 block(ThreadsPerRow, 1, 1);
+  size_t const smem =
+      4 * size_t(kTileVecs) * sizeof(uint4) +
+      (StageDresidual
+           ? 2 * size_t(kTileVecs) * sizeof(uint4)
+           : 0) +
+      2 * size_t(kWarpsPerRow * ClusterN) * sizeof(float) +
+      (6 + (UseTma ? 2 : 0)) * sizeof(uint64_t);
+  void* kernel_args[] = {
+      const_cast<float**>(&x),
+      const_cast<float**>(&weight),
+      const_cast<float**>(&dout),
+      const_cast<float**>(&rstd),
+      &dx,
+      const_cast<float**>(&dresidual_out),
+      &dw_partial,
+      &M_arg,
+      &N_arg,
+      &x_tma,
+      &dout_tma,
+      &dresidual_tma,
+  };
+  auto kernel = rmsnorm_bwd_contig_fp32_cluster_staged_kernel<
+      ClusterN,
+      ThreadsPerRow,
+      MaxVecs,
+      ReloadX,
+      HasDresidualOut,
+      RetainBoth,
+      UseTma,
+      StageDresidual,
+      ReloadBoth>;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+      smem <= 96 * 1024 ? 100 : smem <= 128 * 1024 ? 75 : 50));
+  if constexpr (ClusterN > 8) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  }
+  launch_kernel_cluster(reinterpret_cast<void const*>(kernel),
+                        grid,
+                        block,
+                        kernel_args,
+                        smem,
+                        dim3(ClusterN, 1, 1),
+                        stream);
+
+  float* dw = dw_t.data_ptr<float>();
+  launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
+}
+
+template <bool HasDresidualOut>
+bool try_launch_bwd_contig_fp32_cluster_staged(
+    torch::Tensor const& x_t,
+    torch::Tensor const& weight_t,
+    torch::Tensor const& dout_t,
+    torch::Tensor const& rstd_t,
+    torch::Tensor const& dresidual_out_t,
+    torch::Tensor const& dx_t,
+    torch::Tensor const& dw_t,
+    cudaStream_t stream) {
+  int64_t const N = x_t.size(1);
+  float const* dresidual_out =
+      HasDresidualOut ? dresidual_out_t.const_data_ptr<float>() : nullptr;
+  if (N == 16384) {
+    if constexpr (!HasDresidualOut) {
+      launch_bwd_contig_fp32_cluster_staged<
+          256, 8, true, false, true, true, false, 2>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out, dx_t, dw_t, stream);
+      return true;
+    }
+  }
+  if (N == 65536) {
+    if constexpr (HasDresidualOut) {
+      launch_bwd_contig_fp32_cluster_staged<
+          128, 8, true, true, false, true>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out, dx_t, dw_t, stream);
+    } else {
+      launch_bwd_contig_fp32_cluster_staged<128, 8, false, false>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out, dx_t, dw_t, stream);
+    }
+    return true;
+  }
+  if (N == 131072) {
+    if constexpr (HasDresidualOut) {
+      launch_bwd_contig_fp32_cluster_staged<256, 8, true, true, true>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out, dx_t, dw_t, stream);
+    } else {
+      launch_bwd_contig_fp32_cluster_staged<
+          256, 8, true, false, false, true>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out, dx_t, dw_t, stream);
+    }
+    return true;
+  }
+  return false;
+}
+
 bool try_launch_bwd_contig_fp32_32768_cluster_reg(torch::Tensor const& x_t,
                                                   torch::Tensor const& weight_t,
                                                   torch::Tensor const& dout_t,
@@ -5134,7 +8463,7 @@ bool try_launch_bwd_contig_fp32_32768_cluster_reg_residual(
     return false;
   }
 
-  int const partial_blocks = std::max(sm_count_for_device(x_t.get_device()) * 2, 1);
+  constexpr int partial_blocks = 33;
   constexpr int kMaxVecs = 4;
   auto partial = torch::empty({partial_blocks, N}, x_t.options().dtype(torch::kFloat32));
 
@@ -5147,11 +8476,6 @@ bool try_launch_bwd_contig_fp32_32768_cluster_reg_residual(
   auto* dw_partial = partial.data_ptr<float>();
   int64_t M_arg = M;
   int64_t N_arg = N;
-  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
-  dim3 block(kThreadsPerRow, 1, 1);
-  size_t smem = 32 * sizeof(float) + (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
-                sizeof(uint64_t) +
-                2 * size_t(kThreadsPerRow) * size_t(kMaxVecs) * sizeof(uint4) + 256;
   void* kernel_args[] = {
       const_cast<float**>(&x),
       const_cast<float**>(&weight),
@@ -5163,12 +8487,20 @@ bool try_launch_bwd_contig_fp32_32768_cluster_reg_residual(
       &M_arg,
       &N_arg,
   };
+  dim3 grid(static_cast<unsigned>(partial_blocks * kClusterN), 1, 1);
+  dim3 block(kThreadsPerRow, 1, 1);
+  size_t smem =
+      32 * sizeof(float) +
+      (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
+      sizeof(uint64_t) +
+      2 * size_t(kThreadsPerRow) * size_t(kMaxVecs) * sizeof(uint4) +
+      2 * sizeof(uint64_t) + 256;
   auto kernel =
-      rmsnorm_bwd_contig_fp32_cluster_reg_kernel<kClusterN, kThreadsPerRow, kMaxVecs, false,
-                                                 false, false, true, false, 2, true, true, true,
-                                                 true>;
-  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block, kernel_args, smem,
-                        dim3(kClusterN, 1, 1), stream);
+      rmsnorm_bwd_contig_fp32_cluster_reg_kernel<
+          kClusterN, kThreadsPerRow, kMaxVecs, false, false, true, true,
+          false, 2, true, true, true, true, true>;
+  launch_kernel_cluster(reinterpret_cast<void const*>(kernel), grid, block,
+                        kernel_args, smem, dim3(kClusterN, 1, 1), stream);
 
   float* dw = dw_t.data_ptr<float>();
   launch_reduce_dw_partial(dw_partial, dw, partial_blocks, N, stream, false);
@@ -5485,8 +8817,17 @@ void rmsnorm_fwd(torch::Tensor const& x_t,
       } else if (N == 1024) {
         fast_threads_per_row = 128;
         fast_num_threads = 256;
-      } else if (N == 2048 || N == 4096 || N == 8192) {
+      } else if (N == 2048 || N == 4096 || N == 8192 || N == 16384) {
         fast_threads_per_row = 256;
+      }
+    } else if (!has_residual && !has_rstd_out &&
+               (x_t.scalar_type() == at::ScalarType::Half ||
+                x_t.scalar_type() == at::ScalarType::BFloat16)) {
+      if (N == 4096) {
+        fast_threads_per_row = 128;
+      } else if (N == 8192) {
+        fast_threads_per_row = 256;
+        fast_num_threads = 256;
       }
     }
     if (fast_threads_per_row > fast_num_threads) {
@@ -5494,7 +8835,7 @@ void rmsnorm_fwd(torch::Tensor const& x_t,
     }
     bool const prefer_fwd_split =
         !has_residual && !has_rstd_out &&
-        ((x_t.scalar_type() == at::ScalarType::Float && N >= 32768) ||
+        ((x_t.scalar_type() == at::ScalarType::Float && N >= 16384) ||
          ((x_t.scalar_type() == at::ScalarType::Half ||
            x_t.scalar_type() == at::ScalarType::BFloat16) &&
           N >= 32768));
@@ -5528,12 +8869,23 @@ void rmsnorm_fwd(torch::Tensor const& x_t,
         }
       }
     }
-    if (!launched && has_residual && N >= 65536) {
+    if (!launched && has_residual && N >= 2048) {
       if (x_t.scalar_type() == at::ScalarType::Half) {
-        launched = try_launch_fwd_contig_split_residual<half>(
+        launched = try_launch_fwd_contig_cluster_residual<half>(
             x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+        if (!launched) {
+          launched = try_launch_fwd_contig_split_residual<half>(
+              x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+        }
       } else if (x_t.scalar_type() == at::ScalarType::BFloat16) {
-        launched = try_launch_fwd_contig_split_residual<__nv_bfloat16>(
+        launched = try_launch_fwd_contig_cluster_residual<__nv_bfloat16>(
+            x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+        if (!launched) {
+          launched = try_launch_fwd_contig_split_residual<__nv_bfloat16>(
+              x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
+        }
+      } else if (x_t.scalar_type() == at::ScalarType::Float) {
+        launched = try_launch_fwd_contig_cluster_residual<float>(
             x_t, weight_t, residual_t, out_t, residual_out_t, rstd_t, eps, stream);
       }
     }
@@ -5547,6 +8899,11 @@ void rmsnorm_fwd(torch::Tensor const& x_t,
           fast_num_threads, eps, stream);
     } else if (!launched && x_t.scalar_type() == at::ScalarType::Float) {
       if (!has_residual && !has_rstd_out) {
+        launched = try_launch_fwd_contig_fp32_1024_preload_w(x_t, weight_t, out_t, eps, stream);
+        if (launched) {
+          CUDA_KERNEL_CHECK();
+          return;
+        }
         launched = try_launch_fwd_contig_fp32_preload_w(x_t, weight_t, out_t, eps, stream);
         if (launched) {
           CUDA_KERNEL_CHECK();
@@ -5687,6 +9044,9 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
       dw != nullptr && db == nullptr && dw_t.is_contiguous();
   if (fast_contig_bwd) {
     int fast_threads_per_row = threads_per_row;
+    if (x_t.scalar_type() == at::ScalarType::Float && N == 4096) {
+      fast_threads_per_row = 256;
+    }
     if (x_t.scalar_type() == at::ScalarType::Half ||
         x_t.scalar_type() == at::ScalarType::BFloat16) {
       if (N == 512) {
@@ -5697,8 +9057,12 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
     }
     bool launched = false;
     if (x_t.scalar_type() == at::ScalarType::Float) {
-      launched = try_launch_bwd_contig_fp32_16384_smem_dw(
+      launched = try_launch_bwd_contig_fp32_cluster_staged<false>(
+          x_t, weight_t, dout_t, rstd_t, x_t, dx_t, dw_t, stream);
+      if (!launched) {
+        launched = try_launch_bwd_contig_fp32_16384_smem_dw(
           x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
+      }
       if (!launched) {
         launched = try_launch_bwd_contig_fp32_8192_cp_async(
             x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
@@ -5731,6 +9095,10 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
         launched = try_launch_bwd_contig_half_65536_cluster<half>(
             x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
       }
+      if (!launched) {
+        launched = try_launch_bwd_contig_half_131072_cluster<half>(
+            x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
+      }
     } else if (!launched && x_t.scalar_type() == at::ScalarType::BFloat16) {
       launched = try_launch_bwd_contig_half_cp_async<__nv_bfloat16>(
           x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
@@ -5744,6 +9112,10 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
       }
       if (!launched) {
         launched = try_launch_bwd_contig_half_65536_cluster<__nv_bfloat16>(
+            x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
+      }
+      if (!launched) {
+        launched = try_launch_bwd_contig_half_131072_cluster<__nv_bfloat16>(
             x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream);
       }
     }
@@ -5788,8 +9160,16 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
       }
     }
     if (x_t.scalar_type() == at::ScalarType::Half) {
-      launched = try_launch_bwd_contig_half_8192_tpr1024_residual<half>(
+      launched = try_launch_bwd_contig_half_512_two_row_residual<half>(
           x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
+      if (!launched) {
+        launched = try_launch_bwd_contig_half_8192_reload_residual<half>(
+          x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
+      }
+      if (!launched) {
+        launched = try_launch_bwd_contig_half_8192_tpr1024_residual<half>(
+            x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
+      }
       if (!launched) {
         launched = try_launch_bwd_contig_half_cp_async_residual<half>(
             x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
@@ -5800,13 +9180,33 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
         launched = try_launch_bwd_contig_half_32768_fullrow_dx_tuned<half, true>(
             x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream, dresidual_out);
       }
+      if (!launched) {
+        auto const* dresidual_out =
+            reinterpret_cast<half const*>(dresidual_out_t.const_data_ptr());
+        launched = try_launch_bwd_contig_half_65536_cluster<half, true>(
+            x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream, dresidual_out);
+      }
       if (!launched && N >= 32768) {
         launched = try_launch_bwd_contig_split_residual<half>(
             x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
       }
     } else if (x_t.scalar_type() == at::ScalarType::BFloat16) {
-      launched = try_launch_bwd_contig_half_8192_tpr1024_residual<__nv_bfloat16>(
-          x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
+      launched =
+          try_launch_bwd_contig_half_512_two_row_residual<__nv_bfloat16>(
+              x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t,
+              stream);
+      if (!launched) {
+        launched =
+            try_launch_bwd_contig_half_8192_reload_residual<__nv_bfloat16>(
+                x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t,
+                stream);
+      }
+      if (!launched) {
+        launched =
+            try_launch_bwd_contig_half_8192_tpr1024_residual<__nv_bfloat16>(
+                x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t,
+                stream);
+      }
       if (!launched) {
         launched = try_launch_bwd_contig_half_cp_async_residual<__nv_bfloat16>(
             x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
@@ -5815,6 +9215,12 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
         auto const* dresidual_out =
             reinterpret_cast<__nv_bfloat16 const*>(dresidual_out_t.const_data_ptr());
         launched = try_launch_bwd_contig_half_32768_fullrow_dx_tuned<__nv_bfloat16, true>(
+            x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream, dresidual_out);
+      }
+      if (!launched) {
+        auto const* dresidual_out =
+            reinterpret_cast<__nv_bfloat16 const*>(dresidual_out_t.const_data_ptr());
+        launched = try_launch_bwd_contig_half_65536_cluster<__nv_bfloat16, true>(
             x_t, weight_t, dout_t, rstd_t, dx_t, dw_t, stream, dresidual_out);
       }
       if (!launched && N >= 32768) {
@@ -5830,6 +9236,10 @@ void rmsnorm_bwd(torch::Tensor const& x_t,
       }
       if (!launched) {
         launched = try_launch_bwd_contig_fp32_16384_cluster_reg_residual(
+            x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
+      }
+      if (!launched) {
+        launched = try_launch_bwd_contig_fp32_cluster_staged<true>(
             x_t, weight_t, dout_t, rstd_t, dresidual_out_t, dx_t, dw_t, stream);
       }
       if (!launched) {
@@ -5903,6 +9313,16 @@ void rmsnorm_fwd_fp32_8192_plain(torch::Tensor const& x_t,
       <<<grid, block, smem, stream>>>(x, weight, out, eps_arg);
 }
 
+void rmsnorm_fwd_fp32_1024_plain(torch::Tensor const& x_t,
+                                 torch::Tensor const& weight_t,
+                                 torch::Tensor const& out_t,
+                                 double eps) {
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x_t.get_device());
+  bool const launched = try_launch_fwd_contig_fp32_1024_preload_w(
+      x_t, weight_t, out_t, eps, stream);
+  TORCH_CHECK(launched, "unsupported fp32 1024 plain forward shape");
+}
+
 void rmsnorm_fwd_fp16_32768_plain(torch::Tensor const& x_t,
                                   torch::Tensor const& weight_t,
                                   torch::Tensor const& out_t,
@@ -5918,9 +9338,11 @@ void rmsnorm_fwd_fp16_32768_plain(torch::Tensor const& x_t,
   constexpr int kMaxVecs = 8;
   dim3 grid(static_cast<unsigned>(M_arg * kClusterN), 1, 1);
   dim3 block(kThreadsPerRow, 1, 1);
-  size_t smem = 32 * sizeof(float) + kClusterN * sizeof(float) + 256;
+  size_t smem = sizeof(uint4) * size_t(kThreadsPerRow) * size_t(kMaxVecs) +
+                32 * sizeof(float) + (kThreadsPerRow / 32) * kClusterN * sizeof(float) +
+                sizeof(uint64_t) + 256;
   auto kernel = rmsnorm_fwd_cluster_kernel<half, kClusterN, kThreadsPerRow, kMaxVecs,
-                                           false, 6, 0>;
+                                           true, 0, 0>;
   void* args[] = {const_cast<half**>(&x), const_cast<float**>(&weight), &out,
                   &M_arg, &N_arg, &eps_arg};
   cudaLaunchAttribute attr{};
@@ -5940,7 +9362,11 @@ void rmsnorm_fwd_fp16_32768_plain(torch::Tensor const& x_t,
               "CUDA fp16 32768 forward launch failed");
 }
 
-template <typename T, int ThreadsPerRow, int NumThreads, int MaxVecs, bool PreloadWeight = false>
+template <typename T,
+          int ThreadsPerRow,
+          int NumThreads,
+          int MaxVecs,
+          bool PreloadWeight = false>
 void launch_fwd_residual_plain_direct(torch::Tensor const& x_t,
                                       torch::Tensor const& weight_t,
                                       torch::Tensor const& residual_t,
@@ -5961,7 +9387,14 @@ void launch_fwd_residual_plain_direct(torch::Tensor const& x_t,
   dim3 grid(static_cast<unsigned>((M_arg + kRowsPerBlock - 1) / kRowsPerBlock), 1, 1);
   dim3 block(NumThreads, 1, 1);
   size_t smem = smem_bytes(NumThreads, ThreadsPerRow);
-  rmsnorm_fwd_contig_kernel<T, ThreadsPerRow, NumThreads, MaxVecs, true, false, PreloadWeight>
+  rmsnorm_fwd_contig_kernel<
+      T,
+      ThreadsPerRow,
+      NumThreads,
+      MaxVecs,
+      true,
+      false,
+      PreloadWeight>
       <<<grid, block, smem, at::cuda::getCurrentCUDAStream(x_t.get_device())>>>(
           x, weight, bias, residual, out, residual_out, rstd, M_arg, N_arg, eps_arg);
 }
@@ -5987,7 +9420,7 @@ void rmsnorm_fwd_residual_plain(torch::Tensor const& x_t,
           x_t, weight_t, residual_t, out_t, residual_out_t, eps);
     }
     if (N == 8192) {
-      return launch_fwd_residual_plain_direct<half, 256, 256, 4>(
+      return launch_fwd_residual_plain_direct<half, 256, 256, 4, true>(
           x_t, weight_t, residual_t, out_t, residual_out_t, eps);
     }
   } else if (x_t.scalar_type() == at::ScalarType::BFloat16) {
@@ -6009,11 +9442,19 @@ void rmsnorm_fwd_residual_plain(torch::Tensor const& x_t,
     }
   } else if (x_t.scalar_type() == at::ScalarType::Float) {
     if (N == 512) {
-      return launch_fwd_residual_plain_direct<float, 32, 256, 4, true>(
+      return launch_fwd_residual_plain_direct<float, 128, 128, 1, true>(
+          x_t, weight_t, residual_t, out_t, residual_out_t, eps);
+    }
+    if (N == 1024) {
+      return launch_fwd_residual_plain_direct<float, 256, 256, 1, true>(
           x_t, weight_t, residual_t, out_t, residual_out_t, eps);
     }
     if (N == 2048) {
-      return launch_fwd_residual_plain_direct<float, 256, 256, 2, true>(
+      return launch_fwd_residual_plain_direct<float, 256, 512, 2, true>(
+          x_t, weight_t, residual_t, out_t, residual_out_t, eps);
+    }
+    if (N == 4096) {
+      return launch_fwd_residual_plain_direct<float, 256, 256, 4>(
           x_t, weight_t, residual_t, out_t, residual_out_t, eps);
     }
   }
@@ -6024,6 +9465,8 @@ void rmsnorm_fwd_residual_plain(torch::Tensor const& x_t,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rmsnorm_fwd", &rmsnorm_fwd, "CUDA/PTX RMSNorm forward");
+  m.def("rmsnorm_fwd_fp32_1024_plain", &rmsnorm_fwd_fp32_1024_plain,
+        "CUDA/PTX RMSNorm fp32 1024 plain forward");
   m.def("rmsnorm_fwd_fp32_8192_plain", &rmsnorm_fwd_fp32_8192_plain,
         "CUDA/PTX RMSNorm fp32 8192 plain forward");
   m.def("rmsnorm_fwd_fp16_32768_plain", &rmsnorm_fwd_fp16_32768_plain,

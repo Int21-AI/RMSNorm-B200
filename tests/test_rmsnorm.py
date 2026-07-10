@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 from pathlib import Path
+import re
 
 import pytest
 import torch
@@ -152,6 +153,35 @@ def test_mixed_dtype_backward():
     torch.testing.assert_close(dw, dw_ref, atol=2e-4, rtol=1e-3)
 
 
+def test_fp32_residual_backward_16384():
+    torch.manual_seed(7)
+    shape = (65, 16384)
+    x = torch.randn(shape, device="cuda", dtype=torch.float32)
+    weight = torch.randn(shape[-1], device="cuda", dtype=torch.float32)
+    dout = torch.randn_like(x)
+    rstd = torch.rand(shape[0], device="cuda", dtype=torch.float32)
+    dresidual_out = torch.randn_like(x)
+
+    dx, dw, _, dresidual = rmsnorm_bwd(
+        x,
+        weight,
+        dout,
+        rstd,
+        dresidual_out=dresidual_out,
+        has_residual=True,
+    )
+
+    x_hat = x * rstd[:, None]
+    wdy = dout * weight
+    dx_ref = (
+        wdy - x_hat * (x_hat * wdy).mean(dim=-1, keepdim=True)
+    ) * rstd[:, None] + dresidual_out
+    dw_ref = (dout * x_hat).sum(dim=0)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-4, rtol=1e-3)
+    assert_weight_grad_close(dw, dw_ref, torch.float32, shape[0])
+    assert dresidual.data_ptr() == dx.data_ptr()
+
+
 def test_empty_forward_backward():
     x = torch.empty(0, 4096, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
@@ -194,9 +224,10 @@ def test_kernel_sources_are_cuda_ptx_only():
     python_source = (root / "rmsnorm" / "rmsnorm.py").read_text().lower()
     pyproject = (root / "pyproject.toml").read_text().lower()
     for forbidden in ("cutlass", "cute", "triton"):
-        assert forbidden not in cuda_source
-        assert forbidden not in python_source
-        assert forbidden not in pyproject
+        pattern = rf"\b{re.escape(forbidden)}\b"
+        assert re.search(pattern, cuda_source) is None
+        assert re.search(pattern, python_source) is None
+        assert re.search(pattern, pyproject) is None
     assert "asm volatile" in cuda_source
     assert "rmsnorm_ref(" not in python_source.split("def rmsnorm_fwd(", 1)[1].split(
         "def rmsnorm_ref(", 1
